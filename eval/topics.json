@@ -1,0 +1,29 @@
+{
+  "description": "LLM-as-Judge 基准主题集。覆盖不同难度与信息形态，用于量化优化前(before)/优化后(after)的差异。",
+  "topics": [
+    {
+      "id": "topic-01-easy",
+      "level": "easy",
+      "topic": "Datawhale 是一个什么样的组织",
+      "note": "单一实体、信息相对集中"
+    },
+    {
+      "id": "topic-02-medium",
+      "level": "medium",
+      "topic": "2026 年主流大语言模型 Agent 开发框架对比",
+      "note": "同类对比、需要横向取舍"
+    },
+    {
+      "id": "topic-03-hard",
+      "level": "hard",
+      "topic": "低空经济 eVTOL 产业链上游核心部件（电机、电池、飞控）的竞争格局",
+      "note": "多要素、跨领域、需要拆解"
+    },
+    {
+      "id": "topic-04-longtail",
+      "level": "longtail",
+      "topic": "去中心化自媒体平台（如 Fediverse/Mastodon）如何应对商业社交平台的分流与内容版权挑战",
+      "note": "长尾主题、检索难度高、需要多角度"
+    }
+  ]
+}

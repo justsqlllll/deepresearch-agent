@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# 密钥与本地配置
+.env
+
+# 研究笔记产物
+notes/
+.notes/
+cache/
+
+# 日志
+*.log
+# 语义缓存与评测产物
+search_cache.json
+eval/search_cache.json
+eval/results/*.json
+!eval/results/.gitkeep

@@ -1,0 +1,2 @@
+queries=39 serial_best=761.193s parallel(4)_best=301.607s speedup=2.52x
+P2 parallelism: 761.2s -> 301.6s (-60.4%)
