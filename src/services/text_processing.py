@@ -10,8 +10,7 @@ _TOOL_CALL_RE = re.compile(r"\[TOOL_CALL:[^\]]+\]")
 
 
 def strip_tool_calls(text: str) -> str:
-    """移除文本中的工具调用标记。"""
-
+    """Remove tool markers from generated text."""
     if not text:
         return text
 
@@ -21,22 +20,16 @@ def strip_tool_calls(text: str) -> str:
 def extract_json_payload(text: str) -> Optional[Any]:
     """Best-effort extraction of a JSON object/array embedded in free text.
 
-    Tries the outermost brace/parens pair first, then falls back to the outermost
-    bracket pair. Used by the query expander and eval judge to parse structured
-    LLM output reliably.
+    Decode an object or array in its original order, including fenced JSON.
     """
-
     if not text:
         return None
 
-    for open_char, close_char in (("{", "}"), ("[", "]")):
-        start = text.find(open_char)
-        end = text.rfind(close_char)
-        if start == -1 or end == -1 or end <= start:
-            continue
-        candidate = text[start : end + 1]
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"[\[{]", text):
         try:
-            return json.loads(candidate)
+            value, _ = decoder.raw_decode(text, match.start())
+            return value
         except json.JSONDecodeError:
             continue
 
@@ -45,14 +38,14 @@ def extract_json_payload(text: str) -> Optional[Any]:
 
 def extract_string_list(text: str) -> list[str]:
     """Extract a list of strings from a JSON array (or ``{"queries": [...]}``)."""
-
     payload = extract_json_payload(text)
-    if isinstance(payload, list):
-        return [str(item).strip() for item in payload if str(item).strip()]
     if isinstance(payload, dict):
         for key in ("queries", "query", "items"):
             candidate = payload.get(key)
             if isinstance(candidate, list):
-                return [str(item).strip() for item in candidate if str(item).strip()]
+                payload = candidate
+                break
+    if isinstance(payload, list):
+        return [item.strip() for item in payload if isinstance(item, str) and item.strip()]
     return []
 

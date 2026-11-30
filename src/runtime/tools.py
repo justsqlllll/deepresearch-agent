@@ -162,11 +162,8 @@ def parse_tool_calls(text: str) -> list[ToolCall]:
             position += 1
 
         if body_end == -1:
-            # Unterminated call (truncated stream): keep what we have and stop.
+            # Truncated model output must never trigger a side effect.
             logger.debug("Unterminated tool call at offset %d; ignoring tail", begin)
-            tail = text[body_start:].strip()
-            if name and tail:
-                calls.append(ToolCall(name=name, arguments=tail, original=text[begin:]))
             break
 
         calls.append(
@@ -195,7 +192,8 @@ def parse_tool_arguments(arguments: str) -> dict[str, Any]:
         try:
             payload = json.loads(body)
         except json.JSONDecodeError as exc:
-            logger.warning("Tool arguments are not valid JSON (%s): %s", exc, body[:200])
+            logger.warning("Tool arguments are not valid JSON: %s", exc)
+            return {}
         else:
             if isinstance(payload, dict):
                 return payload
@@ -214,7 +212,7 @@ def strip_tool_calls(text: str) -> str:
     result = text
     for call in parse_tool_calls(text):
         result = result.replace(call.original, "")
-    return result
+    return result.partition(TOOL_CALL_MARKER)[0]
 
 
 __all__ = [

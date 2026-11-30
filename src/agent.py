@@ -1,33 +1,39 @@
-"""Orchestrator coordinating the deep research workflow."""
+"""Coordinate planning, parallel research and evidence-grounded reporting."""
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from dataclasses import asdict
 from pathlib import Path
-from queue import Empty, Queue
-from threading import Lock, Thread
-from typing import Any, Callable, Iterator
-
-from runtime.agent import ResearchAgent
-from runtime.llm import ResearchLLM
-from runtime.note_tool import NoteTool
-from runtime.tools import ToolRegistry
+from queue import Empty, Full, Queue
+from threading import Event, Lock
+from typing import Any
+from uuid import uuid4
 
 from config import Configuration
 from metrics import ResearchTelemetry
+from models import SummaryState, SummaryStateOutput, TodoItem
 from prompts import (
+    planner_note_instructions,
     report_writer_instructions,
     task_summarizer_instructions,
     todo_planner_system_prompt,
 )
-from models import SummaryState, SummaryStateOutput, TodoItem
-from services.planner import PlanningService
+from runtime.agent import ResearchAgent
+from runtime.llm import MODEL_TIMEOUT_ERRORS, ResearchLLM
+from runtime.note_tool import NoteTool
+from runtime.tools import ToolRegistry
+from services.evidence import source_line
 from services.pipeline import RetrievalPipeline
+from services.planner import PlanningService
 from services.reporter import ReportingService
-from services.search import prepare_research_context
+from services.research_loop import TaskResearch
 from services.summarizer import SummarizationService
 from services.tool_events import ToolCallTracker
 
@@ -35,617 +41,470 @@ logger = logging.getLogger(__name__)
 
 
 class DeepResearchAgent:
-    """Coordinator orchestrating the TODO-based research workflow."""
+    """Execute one research run at a time, with separate notes for each run."""
 
     def __init__(self, config: Configuration | None = None) -> None:
-        """Initialise the coordinator with configuration and shared tools."""
+        """Build the shared model client, retrieval pipeline and read-only research roles."""
         self.config = config or Configuration.from_env()
+        if self.config.research_mode == "brief":
+            self.config = self.config.model_copy(update={
+                "adaptive_research": False, "max_web_research_loops": 1,
+                "rerank_mode": "lexical", "rerank_top_k": min(self.config.rerank_top_k or 4, 4),
+                "expansion_queries": min(self.config.expansion_queries, 2),
+            })
         self.llm = self._init_llm()
-
-        self.note_tool = (
-            NoteTool(workspace=self.config.notes_workspace)
-            if self.config.enable_notes
-            else None
-        )
-        self.tools_registry: ToolRegistry | None = None
-        if self.note_tool:
-            registry = ToolRegistry()
-            registry.register(self.note_tool)
-            self.tools_registry = registry
-
-        self._tool_tracker = ToolCallTracker(
-            self.config.notes_workspace if self.config.enable_notes else None
-        )
-        self._tool_event_sink_enabled = False
-        self._state_lock = Lock()
-
-        # Telemetry + retrieval pipeline (P2/P3)
+        self._run_lock = Lock()
+        self._note_lock = Lock()
         self._telemetry = ResearchTelemetry()
         self._pipeline = RetrievalPipeline(self.config, self.llm)
-
-        # Optional deterministic query replay (eval harness): task_id -> fixed
-        # expansion list, used by after_warm so the SAME retrieval workload runs
-        # against a warm cache and only the cache effect is isolated.
-        self._preset_queries: dict[int, list[str]] = {}
-
-        self.todo_agent = self._create_agent(
-            name="研究规划专家",
-            system_prompt=todo_planner_system_prompt.strip(),
+        self._research = TaskResearch(
+            self.config, self.llm, self._pipeline, self._telemetry
         )
-        self.report_agent = self._create_agent(
+        self._tool_tracker = ToolCallTracker(None)
+        self.note_tool: NoteTool | None = None
+
+        # Roles that see external documents have no access to executable tools.
+        instructions = report_writer_instructions.strip()
+        if self.config.research_mode == "brief":
+            instructions += "\n生成快速概览。每节至多一条简短判断，每条不超过两句话；直接回答主题，保留证据边界。"
+        self.report_agent = ResearchAgent(
             name="报告撰写专家",
-            system_prompt=report_writer_instructions.strip(),
+            system_prompt=instructions,
+            llm=self.llm,
         )
-
-        self._summarizer_factory: Callable[[], ResearchAgent] = lambda: self._create_agent(
+        summary_agent = ResearchAgent(
             name="任务总结专家",
             system_prompt=task_summarizer_instructions.strip(),
-        )
-
-        self.planner = PlanningService(self.todo_agent, self.config)
-        self.summarizer = SummarizationService(self._summarizer_factory, self.config)
-        self.reporting = ReportingService(self.report_agent, self.config)
-        self._last_search_notices: list[str] = []
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
-    def _init_llm(self) -> ResearchLLM:
-        """Instantiate the LLM client following configuration preferences."""
-        llm_kwargs: dict[str, Any] = {
-            "temperature": 0.0,
-            "model": self.config.llm_model_id or self.config.local_llm,
-        }
-
-        provider = (self.config.llm_provider or "").strip()
-
-        if provider == "ollama":
-            llm_kwargs["base_url"] = self.config.sanitized_ollama_url()
-            llm_kwargs["api_key"] = self.config.llm_api_key or "ollama"
-        elif provider == "lmstudio":
-            llm_kwargs["base_url"] = self.config.lmstudio_base_url
-            llm_kwargs["api_key"] = self.config.llm_api_key
-        else:
-            llm_kwargs["base_url"] = self.config.llm_base_url
-            llm_kwargs["api_key"] = self.config.llm_api_key
-
-        return ResearchLLM(**llm_kwargs)
-
-    def _create_agent(self, *, name: str, system_prompt: str) -> ResearchAgent:
-        """Instantiate an agent sharing the tool registry and the call tracker."""
-        return ResearchAgent(
-            name=name,
-            system_prompt=system_prompt,
             llm=self.llm,
-            tools=self.tools_registry,
-            tool_call_listener=self._tool_tracker.record,
+        )
+        self.summarizer = SummarizationService(lambda: summary_agent, self.config)
+        self.reporting = ReportingService(self.report_agent, self.config)
+
+    def _init_llm(self) -> ResearchLLM:
+        provider = self.config.llm_provider.strip().lower()
+        key = self.config.llm_api_key
+        if provider == "ollama":
+            base_url = self.config.sanitized_ollama_url()
+            key = key or "ollama"
+        elif provider == "lmstudio":
+            base_url = self.config.lmstudio_base_url
+            key = key or "lm-studio"
+        else:
+            base_url = self.config.llm_base_url
+        return ResearchLLM(
+            temperature=0.0,
+            model=self.config.resolved_model(),
+            base_url=base_url,
+            api_key=key,
+            stream_usage=self.config.llm_stream_usage,
         )
 
-    def _set_tool_event_sink(self, sink: Callable[[dict[str, Any]], None] | None) -> None:
-        """Enable or disable immediate tool event callbacks."""
-        self._tool_event_sink_enabled = sink is not None
-        self._tool_tracker.set_event_sink(sink)
+    @contextmanager
+    def _run_scope(self, topic: str, cancel_event: Event | None = None) -> Iterator[SummaryState]:
+        topic = topic.strip()
+        if not topic:
+            raise ValueError("研究主题不能为空")
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError("同一研究实例已有运行中的任务")
+        try:
+            self.llm.cancel_event = cancel_event
+            workspace = (
+                str(Path(self.config.notes_workspace) / uuid4().hex)
+                if self.config.enable_notes
+                else None
+            )
+            self.note_tool = NoteTool(workspace=workspace) if workspace else None
+            self._tool_tracker = ToolCallTracker(workspace)
+            registry = ToolRegistry()
+            prompt = todo_planner_system_prompt
+            if self.note_tool:
+                registry.register(self.note_tool)
+                prompt += planner_note_instructions
+            self.todo_agent = ResearchAgent(
+                name="研究规划专家",
+                system_prompt=prompt.strip(),
+                llm=self.llm,
+                tools=registry,
+                tool_call_listener=self._tool_tracker.record,
+            )
+            self.planner = PlanningService(self.todo_agent, self.config)
+            self.llm.reset_usage()
+            self._telemetry.begin(topic)
+            yield SummaryState(research_topic=topic)
+        finally:
+            self.llm.cancel_event = None
+            self._run_lock.release()
+
+    def _plan(
+        self, state: SummaryState, preplanned: list[TodoItem] | None = None
+    ) -> list[dict]:
+        started = time.monotonic()
+        if self.config.research_mode == "brief":
+            topic = state.research_topic
+            queries = [topic]
+            if self.config.query_expansion and self.config.expansion_queries > 1:
+                # Preserve the original; the extra query prioritizes primary material without a model trip.
+                qualifier = "一手资料 官方来源" if re.search(r"[\u3400-\u9fff]", topic) else "primary sources documentation"
+                queries.append(f"{topic} {qualifier}")
+            state.todo_items = [TodoItem(id=1, title="快速概览", intent=topic, query=topic, planned_queries=queries)]
+        elif preplanned is None:
+            state.todo_items = self.planner.plan_todo_list(state)
+        else:
+            if len({task.id for task in preplanned}) != len(preplanned):
+                raise ValueError("重放计划包含重复的任务编号")
+            # Replay inputs only. Status, summaries, evidence and note paths belong to the old run.
+            state.todo_items = [
+                TodoItem(id=t.id, title=t.title, intent=t.intent, query=t.query)
+                for t in preplanned
+            ]
+        if not state.todo_items:
+            state.planning_fallback = True
+            state.todo_items = [self.planner.create_fallback_task(state)]
+        events = self._tool_tracker.drain(state, step=0)
+        self._telemetry.record_planning(time.monotonic() - started)
+        return events
 
     def run(
         self,
         topic: str,
         preplanned: list[TodoItem] | None = None,
+        *,
+        preset_queries: dict[int, list[str]] | None = None,
     ) -> SummaryStateOutput:
-        """Execute the research workflow and return the final report.
-
-        ``preplanned`` (eval harness) replays a prior run's exact task list so a
-        cache-warm comparison shares the identical research workload — planning
-        is skipped and the given tasks are executed verbatim.
-        """
-        self._telemetry.begin(topic)
-        state = SummaryState(research_topic=topic)
-
-        plan_started = time.monotonic()
-        if preplanned is not None:
-            state.todo_items = preplanned
-        else:
-            state.todo_items = self.planner.plan_todo_list(state)
-        self._drain_tool_events(state)
-        self._telemetry.record_planning(time.monotonic() - plan_started)
-
-        if not state.todo_items:
-            logger.info("No TODO items generated; falling back to single task")
-            state.todo_items = [self.planner.create_fallback_task(state)]
-
-        if self.config.parallel_tasks and len(state.todo_items) > 1:
-            self._run_tasks_parallel(state)
-        else:
-            for task in state.todo_items:
-                self._run_task_non_streaming(state, task)
-
-        report_started = time.monotonic()
-        report = self.reporting.generate_report(state)
-        report_seconds = time.monotonic() - report_started
-        report_chars = sum(
-            len((task.summary or "") or "") + len((task.sources_summary or "") or "")
-            for task in state.todo_items
-        )
-        self._telemetry.record_report(
-            in_chars=report_chars,
-            out_chars=len(report or ""),
-            seconds=report_seconds,
-        )
-        self._drain_tool_events(state)
-        state.structured_report = report
-        state.running_summary = report
-        self._persist_final_report(state, report)
-        self._telemetry.finish()
-
-        return SummaryStateOutput(
-            running_summary=report,
-            report_markdown=report,
-            todo_items=state.todo_items,
-            telemetry=self._telemetry.summary(),
-        )
-
-    def run_stream(self, topic: str) -> Iterator[dict[str, Any]]:
-        """Execute the workflow yielding incremental progress events."""
-        self._telemetry.begin(topic)
-        state = SummaryState(research_topic=topic)
-        logger.debug("Starting streaming research: topic=%s", topic)
-        yield {"type": "status", "message": "初始化研究流程"}
-
-        state.todo_items = self.planner.plan_todo_list(state)
-        for event in self._drain_tool_events(state, step=0):
-            yield event
-        if not state.todo_items:
-            state.todo_items = [self.planner.create_fallback_task(state)]
-
-        channel_map: dict[int, dict[str, Any]] = {}
-        for index, task in enumerate(state.todo_items, start=1):
-            token = f"task_{task.id}"
-            task.stream_token = token
-            channel_map[task.id] = {"step": index, "token": token}
-
-        yield {
-            "type": "todo_list",
-            "tasks": [self._serialize_task(t) for t in state.todo_items],
-            "step": 0,
-        }
-
-        event_queue: Queue[dict[str, Any]] = Queue()
-
-        def enqueue(
-            event: dict[str, Any],
-            *,
-            task: TodoItem | None = None,
-            step_override: int | None = None,
-        ) -> None:
-            payload = dict(event)
-            target_task_id = payload.get("task_id")
-            if task is not None:
-                target_task_id = task.id
-                payload["task_id"] = task.id
-
-            channel = channel_map.get(target_task_id) if target_task_id is not None else None
-            if channel:
-                payload.setdefault("step", channel["step"])
-                payload["stream_token"] = channel["token"]
-            if step_override is not None:
-                payload["step"] = step_override
-            event_queue.put(payload)
-
-        def tool_event_sink(event: dict[str, Any]) -> None:
-            enqueue(event)
-
-        self._set_tool_event_sink(tool_event_sink)
-
-        threads: list[Thread] = []
-
-        def worker(task: TodoItem, step: int) -> None:
-            try:
-                enqueue(
-                    {
-                        "type": "task_status",
-                        "task_id": task.id,
-                        "status": "in_progress",
-                        "title": task.title,
-                        "intent": task.intent,
-                        "note_id": task.note_id,
-                        "note_path": task.note_path,
-                    },
-                    task=task,
-                )
-
-                for event in self._execute_task(state, task, emit_stream=True, step=step):
-                    enqueue(event, task=task)
-            except Exception as exc:  # pragma: no cover - defensive guardrail
-                logger.exception("Task execution failed", exc_info=exc)
-                enqueue(
-                    {
-                        "type": "task_status",
-                        "task_id": task.id,
-                        "status": "failed",
-                        "detail": str(exc),
-                        "title": task.title,
-                        "intent": task.intent,
-                        "note_id": task.note_id,
-                        "note_path": task.note_path,
-                    },
-                    task=task,
-                )
-            finally:
-                enqueue({"type": "__task_done__", "task_id": task.id})
-
-        for task in state.todo_items:
-            step = channel_map.get(task.id, {}).get("step", 0)
-            thread = Thread(target=worker, args=(task, step), daemon=True)
-            threads.append(thread)
-            thread.start()
-
-        active_workers = len(state.todo_items)
-        finished_workers = 0
-
-        try:
-            while finished_workers < active_workers:
-                event = event_queue.get()
-                if event.get("type") == "__task_done__":
-                    finished_workers += 1
-                    continue
-                yield event
-
-            while True:
-                try:
-                    event = event_queue.get_nowait()
-                except Empty:
-                    break
-                if event.get("type") != "__task_done__":
-                    yield event
-        finally:
-            self._set_tool_event_sink(None)
-            for thread in threads:
-                thread.join()
-
-        report_started = time.monotonic()
-        report = self.reporting.generate_report(state)
-        self._telemetry.record_report(
-            in_chars=sum(
-                len((task.summary or "") or "") for task in state.todo_items
+        """Execute a research request; optionally replay only the given plan inputs."""
+        with self._run_scope(topic) as state:
+            if self.config.research_mode == "brief" and (preplanned is not None or preset_queries):
+                raise ValueError("快速概览自动固定为单任务；自定义任务与查询回放请使用标准模式。")
+            state.preset_queries = {
+                i: list(queries) for i, queries in (preset_queries or {}).items()
+            }
+            self._plan(state, preplanned)
+            for _ in self._run_tasks(state, stream=False, cancelled=Event()):
+                pass
+            report, _events = self._finish(state)
+            return SummaryStateOutput(
+                running_summary=report,
+                report_markdown=report,
+                todo_items=state.todo_items,
+                telemetry=self._measurements(),
+                planning_fallback=state.planning_fallback,
+                report_fallback=state.report_fallback,
             )
-            + sum(len((task.sources_summary or "") or "") for task in state.todo_items),
-            out_chars=len(report or ""),
-            seconds=time.monotonic() - report_started,
-        )
-        self._telemetry.finish()
-        final_step = len(state.todo_items) + 1
-        for event in self._drain_tool_events(state, step=final_step):
-            yield event
-        state.structured_report = report
-        state.running_summary = report
 
-        note_event = self._persist_final_report(state, report)
-        if note_event:
-            yield note_event
+    def run_stream(
+        self,
+        topic: str,
+        *,
+        cancel_event: Event | None = None,
+        summary_chunks: bool = True,
+        include_checkpoints: bool = False,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield progress; cancel queued tasks and stop between upstream operations on disconnect."""
+        cancelled = cancel_event if cancel_event is not None else Event()
+        with self._run_scope(topic, cancelled) as state:
+            yield {"type": "status", "stage": "planning", "message": "正在制定研究计划"}
+            if cancelled.is_set():
+                return
+            yield from self._plan(state)
+            if cancelled.is_set():
+                return
+            if summary_chunks:
+                for task in state.todo_items:
+                    task.stream_token = f"task_{task.id}"
+            yield {
+                "type": "todo_list",
+                "tasks": [asdict(t) for t in state.todo_items],
+                "planning_fallback": state.planning_fallback,
+                "research_mode": self.config.research_mode,
+                "step": 0,
+            }
+            if cancelled.is_set():
+                return
+            for event in self._run_tasks(state, stream=summary_chunks, cancelled=cancelled):
+                if include_checkpoints or event["type"] != "evidence_checkpoint":
+                    yield event
+            if cancelled.is_set():
+                return
+            yield {"type": "status", "stage": "reporting", "message": "正在核对来源并撰写报告"}
+            if cancelled.is_set():
+                return
+            report, events = self._finish(state, cancelled=cancelled)
+            if cancelled.is_set():
+                return
+            yield from events
+            yield {
+                "type": "final_report",
+                "report": report,
+                "telemetry": self._measurements(),
+                "note_id": state.report_note_id,
+                "note_path": state.report_note_path,
+                "report_fallback": state.report_fallback,
+            }
+            yield {"type": "done"}
 
-        yield {
-            "type": "final_report",
-            "report": report,
-            "note_id": state.report_note_id,
-            "note_path": state.report_note_path,
+    def _measurements(self) -> dict[str, Any]:
+        return {
+            **self._telemetry.summary(), "research_mode": self.config.research_mode,
+            "llm_usage": self.llm.usage_summary(),
         }
-        yield {"type": "done"}
 
-    # ------------------------------------------------------------------
-    # Execution helpers
-    # ------------------------------------------------------------------
-    def _run_tasks_parallel(self, state: SummaryState) -> None:
-        """Execute all research tasks concurrently (non-streaming path).
-
-        Tasks are independent (their own pthread, their own ``TodoItem`` and
-        summarizer agent); shared state mutations are guarded by ``_state_lock``
-        (see `_execute_task`) and the note/tool trackers are already thread-safe.
-        """
-        workers = max(1, min(int(self.config.max_parallel_tasks), len(state.todo_items)))
-        logger.info(
-            "Running %d research tasks in parallel (max_workers=%d)",
-            len(state.todo_items),
-            workers,
+    def _run_tasks(
+        self,
+        state: SummaryState,
+        *,
+        stream: bool,
+        cancelled: Event,
+    ) -> Iterator[dict[str, Any]]:
+        workers = (
+            min(len(state.todo_items), max(1, self.config.max_parallel_tasks))
+            if self.config.parallel_tasks
+            else 1
         )
-        with ThreadPoolExecutor(
+        # Backpressure applies to summary tokens as well as task status events.
+        queue: Queue[dict[str, Any] | None] = Queue(maxsize=64)
+
+        def enqueue(event: dict[str, Any] | None) -> None:
+            while not cancelled.is_set():
+                try:
+                    queue.put(event, timeout=0.1)
+                    return
+                except Full:
+                    continue
+
+        def work(task: TodoItem, step: int) -> None:
+            try:
+                if cancelled.is_set():
+                    return
+                self._telemetry.task_started(task.id, task.title)
+                task.status = "in_progress"
+                base = {
+                    "step": step,
+                    "task_id": task.id,
+                    "stream_token": task.stream_token,
+                }
+                enqueue(
+                    {
+                        **base,
+                        "type": "task_status",
+                        "status": task.status,
+                        "title": task.title,
+                        "intent": task.intent,
+                        "note_id": task.note_id,
+                        "note_path": task.note_path,
+                    }
+                )
+                try:
+                    with closing(
+                        self._execute_task(task, state, stream, cancelled)
+                    ) as events:
+                        for event in events:
+                            if cancelled.is_set():
+                                return
+                            enqueue({**base, **event})
+                except MODEL_TIMEOUT_ERRORS:
+                    logger.warning("Task %d exceeded the model request timeout", task.id)
+                    task.status = "failed"
+                    task.notices.append("任务总结调用超时，已保留检索来源。")
+                except Exception:
+                    logger.exception("Research task %d failed", task.id)
+                    task.status = "failed"
+                    task.notices.append("任务执行失败，请查看服务端日志。")
+                if cancelled.is_set():
+                    return
+                for event in self._save_task_note(state, task, step):
+                    enqueue({**base, **event})
+                enqueue({**base, "type": "task_status", **asdict(task)})
+            finally:
+                enqueue(None)
+
+        pool = ThreadPoolExecutor(
             max_workers=workers, thread_name_prefix="research-task"
-        ) as pool:
-            futures = [
-                pool.submit(self._run_task_non_streaming, state, task)
-                for task in state.todo_items
-            ]
-            for future in as_completed(futures):
-                # propagate any task exception exactly like the serial path would
-                future.result()
-
-    def _run_task_non_streaming(self, state: SummaryState, task: TodoItem) -> None:
-        """Fully execute a task in non-streaming mode.
-
-        ``_execute_task`` is a generator (it yields progress events for the SSE
-        path), so calling it alone would do nothing — this helper drains the
-        generator so the search + summarization side effects actually run.
-        """
-        for _event in self._execute_task(state, task, emit_stream=False):
-            pass
+        )
+        futures = []
+        remaining = len(state.todo_items)
+        try:
+            for step, task in enumerate(state.todo_items, 1):
+                futures.append(pool.submit(work, task, step))
+            while remaining and not cancelled.is_set():
+                try:
+                    event = queue.get(timeout=0.1)
+                except Empty:
+                    continue
+                if event is None:
+                    remaining -= 1
+                else:
+                    yield event
+            if not cancelled.is_set():
+                for future in futures:
+                    future.result()
+        finally:
+            # Generator.close() reaches this block even while a producer is blocked on a full queue.
+            if any(not f.done() for f in futures) and remaining:
+                cancelled.set()
+            pool.shutdown(wait=True, cancel_futures=True)
 
     def _execute_task(
         self,
-        state: SummaryState,
         task: TodoItem,
-        *,
-        emit_stream: bool,
-        step: int | None = None,
+        state: SummaryState,
+        stream: bool,
+        cancelled: Event,
     ) -> Iterator[dict[str, Any]]:
-        """Run search + summarization for a single task."""
-        task.status = "in_progress"
-        self._telemetry.task_started(task.id, task.title)
-
-        search_result, notices, answer_text, backend = self._pipeline.run(
-            task.query,
-            task.intent,
-            task.id,
-            state.research_loop_count,
-            telemetry=self._telemetry,
-            preset_queries=(self._preset_queries or {}).get(task.id),
+        backend = yield from self._research.search(
+            task,
+            state.preset_queries.get(task.id) or task.planned_queries or None,
+            cancelled,
         )
-        self._last_search_notices = notices
-        task.notices = notices
-
-        if emit_stream:
-            for event in self._drain_tool_events(state, step=step):
-                yield event
-        else:
-            self._drain_tool_events(state)
-
-        if notices and emit_stream:
-            for notice in notices:
-                if notice:
-                    yield {
-                        "type": "status",
-                        "message": notice,
-                        "task_id": task.id,
-                        "step": step,
-                    }
-
-        if not search_result or not search_result.get("results"):
-            task.status = "skipped"
-            if emit_stream:
-                for event in self._drain_tool_events(state, step=step):
-                    yield event
-                yield {
-                    "type": "task_status",
-                    "task_id": task.id,
-                    "status": "skipped",
-                    "title": task.title,
-                    "intent": task.intent,
-                    "note_id": task.note_id,
-                    "note_path": task.note_path,
-                    "step": step,
-                }
-            else:
-                self._drain_tool_events(state)
+        if cancelled.is_set():
             return
-        else:
-            if not emit_stream:
-                self._drain_tool_events(state)
-
-        sources_summary, context = prepare_research_context(
-            search_result,
-            answer_text,
-            self.config,
-        )
-
-        task.sources_summary = sources_summary
-
-        with self._state_lock:
-            state.web_research_results.append(context)
-            state.sources_gathered.append(sources_summary)
-            state.research_loop_count += 1
-
-        summary_text: str | None = None
-        summarize_in_chars = len(context) + 800  # context dominates the prompt
-
-        if emit_stream:
-            for event in self._drain_tool_events(state, step=step):
-                yield event
-            yield {
-                "type": "sources",
-                "task_id": task.id,
-                "latest_sources": sources_summary,
-                "raw_context": context,
-                "step": step,
-                "backend": backend,
-                "note_id": task.note_id,
-                "note_path": task.note_path,
-            }
-
-            summarize_started = time.monotonic()
-            summary_stream, summary_getter = self.summarizer.stream_task_summary(state, task, context)
-            try:
-                for event in self._drain_tool_events(state, step=step):
-                    yield event
-                for chunk in summary_stream:
-                    if chunk:
+        if not task.sources:
+            task.status = "failed" if task.stop_reason == "search_failed" else "skipped"
+            return
+        task.sources_summary = "\n".join(source_line(source) for source in task.sources)
+        context = json.dumps(task.sources, ensure_ascii=False)
+        yield {
+            "type": "sources",
+            "latest_sources": task.sources_summary,
+            "sources": task.sources,
+            "raw_context": context,
+            "backend": backend,
+            "note_id": task.note_id,
+            "note_path": task.note_path,
+        }
+        if cancelled.is_set():
+            return
+        if self.config.research_mode == "brief":
+            task.summary = "\n".join(
+                f"[{s['id']}] {s['excerpt'][:240]}" for s in task.sources
+            )
+            task.status = "completed"
+            if stream:
+                yield {"type": "task_summary_chunk", "content": task.summary, "note_id": task.note_id}
+            return
+        started = time.monotonic()
+        input_chars = len(self.summarizer.build_prompt(state, task, context))
+        try:
+            if stream:
+                chunks, get_summary = self.summarizer.stream_task_summary(
+                    state, task, context
+                )
+                with closing(chunks) as summary_chunks:
+                    for chunk in summary_chunks:
+                        if cancelled.is_set():
+                            return
                         yield {
                             "type": "task_summary_chunk",
-                            "task_id": task.id,
                             "content": chunk,
                             "note_id": task.note_id,
-                            "step": step,
                         }
-                    for event in self._drain_tool_events(state, step=step):
-                        yield event
-            finally:
-                summary_text = summary_getter()
-                self._telemetry.record_summarize(
-                    task.id,
-                    in_chars=summarize_in_chars,
-                    out_chars=len(summary_text or ""),
-                    seconds=time.monotonic() - summarize_started,
-                )
-        else:
-            summarize_started = time.monotonic()
-            summary_text = self.summarizer.summarize_task(state, task, context)
+                task.summary = get_summary()
+            else:
+                task.summary = self.summarizer.summarize_task(state, task, context)
+        finally:
             self._telemetry.record_summarize(
                 task.id,
-                in_chars=summarize_in_chars,
-                out_chars=len(summary_text or ""),
-                seconds=time.monotonic() - summarize_started,
+                in_chars=input_chars,
+                out_chars=len(task.summary or ""),
+                seconds=time.monotonic() - started,
             )
-            self._drain_tool_events(state)
-
-        task.summary = summary_text.strip() if summary_text else "暂无可用信息"
-        task.status = "completed"
-
-        if emit_stream:
-            for event in self._drain_tool_events(state, step=step):
-                yield event
-            yield {
-                "type": "task_status",
-                "task_id": task.id,
-                "status": "completed",
-                "summary": task.summary,
-                "sources_summary": task.sources_summary,
-                "note_id": task.note_id,
-                "note_path": task.note_path,
-                "step": step,
-            }
+        if task.summary:
+            task.status = "completed"
         else:
-            self._drain_tool_events(state)
+            task.status = "failed"
+            task.notices.append("模型未返回可用的任务总结。")
 
-    def _drain_tool_events(
-        self,
-        state: SummaryState,
-        *,
-        step: int | None = None,
-    ) -> list[dict[str, Any]]:
-        """Proxy to the shared tool call tracker."""
-        events = self._tool_tracker.drain(state, step=step)
-        if self._tool_event_sink_enabled:
+    def _finish(
+        self, state: SummaryState, cancelled: Event | None = None
+    ) -> tuple[str, list[dict]]:
+        started = time.monotonic()
+        report = self.reporting.generate_report(state)
+        self._telemetry.record_report(
+            in_chars=self.reporting.input_chars,
+            out_chars=self.reporting.output_chars,
+            seconds=time.monotonic() - started,
+        )
+        state.structured_report = state.running_summary = report
+        events = []
+        if self.note_tool and not (cancelled and cancelled.is_set()):
+            parameters = {
+                "action": "create",
+                "title": f"研究报告：{state.research_topic}",
+                "note_type": "conclusion",
+                "tags": ["deep_research", "report"],
+                "content": report,
+            }
+            note_id, events = self._write_note(
+                state, parameters, len(state.todo_items) + 1
+            )
+            if note_id:
+                state.report_note_id = note_id
+                state.report_note_path = str(self.note_tool.workspace / f"{note_id}.md")
+                events.append(
+                    {
+                        "type": "report_note",
+                        "note_id": note_id,
+                        "note_path": state.report_note_path,
+                        "title": parameters["title"],
+                        "content": report,
+                    }
+                )
+        self._telemetry.finish()
+        return report, events
+
+    def _save_task_note(
+        self, state: SummaryState, task: TodoItem, step: int
+    ) -> list[dict]:
+        if self.note_tool is None:
             return []
+        content = "\n\n".join(
+            [
+                task.intent,
+                f"状态：{task.status}",
+                task.summary or "暂无总结",
+                task.sources_summary or "无可引用来源",
+            ]
+        )
+        parameters = {
+            "action": "update" if task.note_id else "create",
+            "task_id": task.id,
+            "title": f"任务 {task.id}: {task.title}",
+            "note_type": "task_state",
+            "tags": ["deep_research", f"task_{task.id}"],
+            "content": content,
+        }
+        if task.note_id:
+            parameters["note_id"] = task.note_id
+        _note_id, events = self._write_note(state, parameters, step)
         return events
+
+    def _write_note(
+        self, state: SummaryState, parameters: dict, step: int
+    ) -> tuple[str | None, list[dict]]:
+        # Serialize record + drain so the worker that writes the note emits its own tool event.
+        with self._note_lock:
+            result = self.note_tool.run(parameters)
+            self._tool_tracker.record(
+                {
+                    "agent_name": "研究协调器",
+                    "tool_name": "note",
+                    "parsed_parameters": parameters,
+                    "result": result,
+                }
+            )
+            events = self._tool_tracker.drain(state, step=step)
+        if result.startswith("❌"):
+            logger.warning("Could not persist %s note", parameters["note_type"])
+            return None, events
+        match = re.search(r"^ID:\s*(\S+)", result, flags=re.MULTILINE)
+        return parameters.get("note_id") or (match.group(1) if match else None), events
 
     @property
     def _tool_call_events(self) -> list[dict[str, Any]]:
-        """Expose recorded tool events for legacy integrations."""
         return self._tool_tracker.as_dicts()
 
-    def _serialize_task(self, task: TodoItem) -> dict[str, Any]:
-        """Convert task dataclass to serializable dict for frontend."""
-        return {
-            "id": task.id,
-            "title": task.title,
-            "intent": task.intent,
-            "query": task.query,
-            "status": task.status,
-            "summary": task.summary,
-            "sources_summary": task.sources_summary,
-            "note_id": task.note_id,
-            "note_path": task.note_path,
-            "stream_token": task.stream_token,
-        }
 
-    def _persist_final_report(self, state: SummaryState, report: str) -> dict[str, Any] | None:
-        if not self.note_tool or not report or not report.strip():
-            return None
-
-        note_title = f"研究报告：{state.research_topic}".strip() or "研究报告"
-        tags = ["deep_research", "report"]
-        content = report.strip()
-
-        note_id = self._find_existing_report_note_id(state)
-        response = ""
-
-        if note_id:
-            response = self.note_tool.run(
-                {
-                    "action": "update",
-                    "note_id": note_id,
-                    "title": note_title,
-                    "note_type": "conclusion",
-                    "tags": tags,
-                    "content": content,
-                }
-            )
-            if response.startswith("❌"):
-                note_id = None
-
-        if not note_id:
-            response = self.note_tool.run(
-                {
-                    "action": "create",
-                    "title": note_title,
-                    "note_type": "conclusion",
-                    "tags": tags,
-                    "content": content,
-                }
-            )
-            note_id = self._extract_note_id_from_text(response)
-
-        if not note_id:
-            return None
-
-        state.report_note_id = note_id
-        if self.config.notes_workspace:
-            note_path = Path(self.config.notes_workspace) / f"{note_id}.md"
-            state.report_note_path = str(note_path)
-        else:
-            note_path = None
-
-        payload = {
-            "type": "report_note",
-            "note_id": note_id,
-            "title": note_title,
-            "content": content,
-        }
-        if note_path:
-            payload["note_path"] = str(note_path)
-
-        return payload
-
-    def _find_existing_report_note_id(self, state: SummaryState) -> str | None:
-        if state.report_note_id:
-            return state.report_note_id
-
-        for event in reversed(self._tool_tracker.as_dicts()):
-            if event.get("tool") != "note":
-                continue
-
-            parameters = event.get("parsed_parameters") or {}
-            if not isinstance(parameters, dict):
-                continue
-
-            action = parameters.get("action")
-            if action not in {"create", "update"}:
-                continue
-
-            note_type = parameters.get("note_type")
-            if note_type != "conclusion":
-                title = parameters.get("title")
-                if not (isinstance(title, str) and title.startswith("研究报告")):
-                    continue
-
-            note_id = parameters.get("note_id")
-            if not note_id:
-                note_id = self._tool_tracker._extract_note_id(event.get("result", ""))  # type: ignore[attr-defined]
-
-            if note_id:
-                return note_id
-
-        return None
-
-    @staticmethod
-    def _extract_note_id_from_text(response: str) -> str | None:
-        if not response:
-            return None
-
-        match = re.search(r"ID:\s*([^\n]+)", response)
-        if not match:
-            return None
-
-        return match.group(1).strip()
-
-
-def run_deep_research(topic: str, config: Configuration | None = None) -> SummaryStateOutput:
-    """Convenience function mirroring the class-based API."""
-    agent = DeepResearchAgent(config=config)
-    return agent.run(topic)
+def run_deep_research(
+    topic: str, config: Configuration | None = None
+) -> SummaryStateOutput:
+    """Run the research workflow using a fresh coordinator."""
+    return DeepResearchAgent(config=config).run(topic)

@@ -1,30 +1,25 @@
-"""Retrieval pipeline: query expansion -> (cache | live search) -> rerank.
-
-Replaces the single ``dispatch_search`` call per task with the P3-enhanced flow
-while keeping the exact same return contract, so ``_execute_task`` only needs a
-one-line swap. All counters/timings are reported into the shared telemetry.
-
-Thread-safety: every mutable collaborator (cache, telemetry) owns its own lock;
-the shared ``SearchTool`` is a stateless requests wrapper already exercised by
-the parallel streaming path.
-"""
+"""Query expansion, bounded retrieval, cached replay and deterministic reranking."""
 
 from __future__ import annotations
 
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-from typing import Any, List, Optional, Tuple
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from threading import BoundedSemaphore, Event, Lock
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 from config import Configuration
 from metrics import ResearchTelemetry
-from runtime.llm import ResearchLLM
-from services.cache import SearchCache
+from services.cache import SearchCache, normalize_query
 from services.expander import QueryExpander
 from services.rerank import rerank_results
 from services.search import dispatch_search
 from utils import get_config_value
+
+if TYPE_CHECKING:
+    from runtime.llm import ResearchLLM
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +32,11 @@ class RetrievalPipeline:
         config: Configuration,
         llm: ResearchLLM,
     ) -> None:
+        """Share the outbound concurrency budget across every task in this run."""
         self._config = config
+        self._search_slots = BoundedSemaphore(max(1, int(config.max_parallel_tasks)))
+        self._pending: dict[tuple[str, str, int], Future[_SubQueryOutcome]] = {}
+        self._pending_lock = Lock()
         self._expander = (
             QueryExpander(llm, config) if config.query_expansion else None
         )
@@ -49,6 +48,7 @@ class RetrievalPipeline:
 
     @property
     def cache(self) -> Optional[SearchCache]:
+        """Return the configured cache, if enabled."""
         return self._cache
 
     def run(
@@ -59,6 +59,7 @@ class RetrievalPipeline:
         loop_count: int,
         telemetry: Optional[ResearchTelemetry] = None,
         preset_queries: Optional[List[str]] = None,
+        cancelled: Optional[Event] = None,
     ) -> Tuple[dict[str, Any] | None, List[str], Optional[str], str]:
         """Return ``(payload, notices, answer_text, backend_label)`` — same shape as ``dispatch_search``.
 
@@ -68,79 +69,71 @@ class RetrievalPipeline:
         """
         if preset_queries:
             queries = list(preset_queries)
-        elif self._expander is not None:
+        elif self._expander is not None and not (cancelled and cancelled.is_set()):
             queries, _ = self._expander.expand(query, intent)
         else:
             queries = [query]
 
-        if telemetry is not None:
-            telemetry.record_expansion(task_id, queries)
-
-        bucket = get_config_value(self._config.search_api)
         backend_label = get_config_value(self._config.search_api)
+        # Pre-v2 entries did not identify the retrieval mode and could contain
+        # synthesized Perplexity text attributed to the first citation.
+        bucket = f"v2:{backend_label}:{'full' if self._config.fetch_full_page else 'snippet'}"
 
         fanout_started = time.monotonic()
-        outcomes = self._resolve_queries(queries, bucket, loop_count)
-        if telemetry is not None:
-            telemetry.record_search_wall(task_id, time.monotonic() - fanout_started)
+        outcomes = self._resolve_queries(queries, bucket, loop_count, cancelled)
+        fanout_seconds = time.monotonic() - fanout_started
 
         all_results: List[dict[str, Any]] = []
         answers: List[str] = []
         notices: List[str] = []
-        real_calls = 0
+        backends: list[str] = []
 
         # Accumulate in query order (not completion order) so the merged result
         # list — and therefore the rerank input — stays deterministic.
         for outcome in outcomes:
-            if outcome.backend:
-                backend_label = outcome.backend
             notices.extend(outcome.notices)
-            if outcome.failed:
-                continue
+            rows = (outcome.payload or {}).get("results", [])
+            if outcome.backend:
+                backends.append(outcome.backend)
             if outcome.answer:
                 answers.append(outcome.answer)
-            if not outcome.from_cache:
-                real_calls += 1
-            if telemetry is not None:
-                telemetry.record_search(
-                    task_id,
-                    from_cache=outcome.from_cache,
-                    n_results=len((outcome.payload or {}).get("results", [])),
-                    seconds=outcome.elapsed,
-                )
-            all_results.extend((outcome.payload or {}).get("results", []))
+            all_results.extend(rows)
 
-        # URL-level de-duplication + relevance reranking
-        merged_before = _dedupe_by_url(all_results)
-        top_k = int(self._config.rerank_top_k or 0)
-        if top_k <= 0 or self._config.rerank_mode != "lexical":
-            final_results = merged_before
-            reranked_after = len(final_results)
-        else:
-            final_results = rerank_results(merged_before, query, intent, top_k)
-            reranked_after = len(final_results)
+        top_k = int(self._config.rerank_top_k or 0) if self._config.rerank_mode == "lexical" else 0
+        final_results = rerank_results(all_results, query, intent, top_k)
 
+        failed_calls = sum(outcome.failed and not outcome.shared for outcome in outcomes)
+        cache_hits = sum(outcome.from_cache for outcome in outcomes)
         if telemetry is not None:
-            telemetry.record_rerank(
+            telemetry.record_search_round(
                 task_id,
-                before=len(all_results),
-                after=reranked_after,
+                queries=queries,
+                candidates=len(all_results),
+                kept=len(final_results),
+                wall_seconds=fanout_seconds,
+                search_seconds=sum(outcome.elapsed for outcome in outcomes),
+                cache_hits=cache_hits,
+                failed_calls=failed_calls,
+                coalesced=sum(outcome.shared for outcome in outcomes),
+                skipped=sum(outcome.skipped for outcome in outcomes),
             )
-
         logger.info(
-            "Pipeline: queries=%d real=%d cache=%d merged=%d kept=%d",
+            "Pipeline: queries=%d failed=%d cache=%d merged=%d kept=%d",
             len(queries),
-            real_calls,
-            len(queries) - real_calls,
+            failed_calls,
+            cache_hits,
             len(all_results),
-            reranked_after,
+            len(final_results),
         )
 
+        backend_label = ", ".join(dict.fromkeys(backends)) or backend_label
         payload = {
             "results": final_results,
+            "queries": list(queries),
             "backend": backend_label,
             "answer": "\n".join(dict.fromkeys(a for a in answers if a)) or None,
             "notices": notices,
+            "all_searches_failed": bool(outcomes) and all(outcome.failed for outcome in outcomes),
         }
         return payload, notices, payload["answer"], backend_label
 
@@ -149,27 +142,18 @@ class RetrievalPipeline:
         queries: List[str],
         bucket: str,
         loop_count: int,
+        cancelled: Optional[Event],
     ) -> List[_SubQueryOutcome]:
-        """Resolve every sub-query, preserving query order.
-
-        The task-level pool caps how many *tasks* run at once; on its own that
-        still leaves a task's own sub-queries executing one after another, so
-        the retrieval stage runs well below the parallelism the controlled
-        probe measures. Fanning the sub-queries out here closes that gap. Every
-        collaborator touched (cache, search tool) is already thread-safe — the
-        task-level pool has been calling them concurrently all along.
-        """
+        """Resolve sub-queries concurrently and merge in query order."""
         if len(queries) <= 1 or not self._config.parallel_subqueries:
-            return [self._resolve_one(q, bucket, loop_count) for q in queries]
+            return [self._resolve_one(q, bucket, loop_count, cancelled) for q in queries]
 
         workers = max(1, min(int(self._config.max_parallel_tasks), len(queries)))
         with ThreadPoolExecutor(
             max_workers=workers, thread_name_prefix="subquery"
         ) as pool:
-            # map() preserves input order and re-raises worker exceptions;
-            # _resolve_one swallows its own, so nothing escapes.
             return list(
-                pool.map(lambda q: self._resolve_one(q, bucket, loop_count), queries)
+                pool.map(lambda q: self._resolve_one(q, bucket, loop_count, cancelled), queries)
             )
 
     def _resolve_one(
@@ -177,35 +161,75 @@ class RetrievalPipeline:
         sub_query: str,
         bucket: str,
         loop_count: int,
+        cancelled: Optional[Event],
     ) -> _SubQueryOutcome:
         """Serve one sub-query from cache or the live backend."""
-        if self._cache is not None:
-            cached_payload = self._cache.get(sub_query, backend=bucket)
-            if cached_payload is not None:
-                logger.info("Search cache HIT: %s", sub_query)
-                return _SubQueryOutcome(
-                    query=sub_query, payload=cached_payload, from_cache=True
-                )
+        if cancelled and cancelled.is_set():
+            return _SubQueryOutcome(query=sub_query, skipped=True)
+        key = (bucket, normalize_query(sub_query), loop_count)
+        with self._pending_lock:
+            future = self._pending.get(key)
+            owner = future is None
+            if owner:
+                cached = self._cache.get(sub_query, backend=bucket) if self._cache else None
+                if cached is not None:
+                    return _SubQueryOutcome(
+                        query=sub_query, payload=cached, from_cache=True,
+                        notices=list(cached.get("notices") or []),
+                        answer=cached.get("answer"), backend=cached.get("backend"),
+                    )
+                self._pending[key] = future = Future()
 
-        started = time.monotonic()
+        if not owner:
+            # Waiters consume no provider slot. A failed owner wakes every waiter;
+            # only active requests are shared, so a later call can retry normally.
+            if cancelled:
+                while not future.done():
+                    if cancelled.is_set():
+                        return _SubQueryOutcome(query=sub_query, skipped=True)
+                    wait([future], timeout=0.1)
+            outcome = deepcopy(future.result())
+            return replace(outcome, query=sub_query, shared=not outcome.skipped, elapsed=0.0)
+
         try:
-            payload, sub_notices, answer_text, resolved_backend = dispatch_search(
-                sub_query,
-                self._config,
-                loop_count,
-            )
-        except Exception as exc:  # a failing sub-query must not kill the task
-            logger.warning("Sub-query search failed (%s): %s", sub_query, exc)
-            return _SubQueryOutcome(
-                query=sub_query,
-                notices=[f"子查询「{sub_query}」检索失败：{exc}"],
-                elapsed=time.monotonic() - started,
-                failed=True,
-            )
+            outcome = self._dispatch_one(sub_query, loop_count, cancelled)
+            if self._cache is not None and outcome.payload is not None:
+                self._cache.put(sub_query, outcome.payload, backend=bucket)
+            future.set_result(outcome)
+            return outcome
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        finally:
+            with self._pending_lock:
+                self._pending.pop(key)
 
-        elapsed = time.monotonic() - started
-        if self._cache is not None and payload is not None:
-            self._cache.put(sub_query, payload, backend=bucket)
+    def _dispatch_one(
+        self, sub_query: str, loop_count: int, cancelled: Optional[Event]
+    ) -> _SubQueryOutcome:
+        while not self._search_slots.acquire(timeout=0.1):
+            if cancelled and cancelled.is_set():
+                return _SubQueryOutcome(query=sub_query, skipped=True)
+        try:
+            if cancelled and cancelled.is_set():
+                return _SubQueryOutcome(query=sub_query, skipped=True)
+            started = time.monotonic()
+            try:
+                payload, sub_notices, answer_text, resolved_backend = dispatch_search(
+                    sub_query, self._config, loop_count
+                )
+            except Exception as exc:
+                logger.warning("Sub-query search failed (%s)", type(exc).__name__)
+                return _SubQueryOutcome(
+                    query=sub_query,
+                    notices=[f"子查询「{sub_query}」检索失败（{type(exc).__name__}）"],
+                    elapsed=time.monotonic() - started,
+                    failed=True,
+                )
+            elapsed = time.monotonic() - started
+
+        finally:
+            self._search_slots.release()
 
         return _SubQueryOutcome(
             query=sub_query,
@@ -229,16 +253,5 @@ class _SubQueryOutcome:
     elapsed: float = 0.0
     from_cache: bool = False
     failed: bool = False
-
-
-def _dedupe_by_url(results: List[dict[str, Any]]) -> List[dict[str, Any]]:
-    """Drop duplicate URLs, keeping the first occurrence (kept order stable)."""
-    seen: set[str] = set()
-    deduped: List[dict[str, Any]] = []
-    for item in results:
-        url = str(item.get("url") or "")
-        if not url or url in seen:
-            continue
-        seen.add(url)
-        deduped.append(item)
-    return deduped
+    shared: bool = False
+    skipped: bool = False

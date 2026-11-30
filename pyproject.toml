@@ -9,6 +9,7 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = [
+    "anyio>=4.0",
     "fastapi>=0.115.0",
     "langgraph>=1.0.0",
     "langchain>=1.0.0",
@@ -18,7 +19,7 @@ dependencies = [
     "requests>=2.31.0",
     "uvicorn[standard]>=0.32.0",
     "ddgs>=9.6.1",
-    "loguru>=0.7.3",
+    "pydantic>=2.10",
 ]
 
 [project.optional-dependencies]
@@ -29,13 +30,15 @@ requires = ["setuptools>=73.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["src"]
+packages = ["runtime", "services"]
+py-modules = ["agent", "config", "deep_research_agent", "main", "metrics", "models", "prompts", "utils"]
 
 [tool.setuptools.package-dir]
-"src" = "src"
+"" = "src"
 
 [tool.setuptools.package-data]
 "*" = ["py.typed"]
+services = ["web/*.html", "web/*.css", "web/*.js"]
 
 [tool.ruff]
 lint.select = [
@@ -67,5 +70,10 @@ convention = "google"
 
 [dependency-groups]
 dev = [
+    "pytest>=8,<10",
     "ruff>=0.12.7",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]

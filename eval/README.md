@@ -1,122 +1,104 @@
-# 评测框架（LLM-as-Judge 基准）
+# 研究 Agent 实验与复验
 
-量化"优化前后"差异的测量装置。同一份代码通过 `Configuration` 开关跑两种模式，
-保证 A/B 公平：**before** 全部关闭，**after** 全部开启。
+从项目根目录运行以下命令。实验在同一份代码上切换配置；若目标是评价两次代码提交，请分别留存版本、原始结果与运行环境，另作分析。项目根目录的测试文档覆盖安装、接口与 SSE 验收。
 
-## 完整流程（约 4 主题 × 3 次运行）
+## 1. 准备环境
 
-```bash
-cd backend
-# 0) 重要：所有阶段用同一个 judge 模型打分才公平（可和主研究模型不同）
-export JUDGE_MODEL_ID=qwen3.8-flash     # 可选，不设则用主模型当 judge
+在具备 Python 与 uv 的测试机执行 `uv sync --locked`。根据根目录 `.env.example` 新建本地 `.env`，设置实际可用的 LLM 兼容端点、研究模型和检索供应商。用 Tavily 时设置 `SEARCH_API=tavily` 和自己的 `TAVILY_API_KEY`。将 `JUDGE_MODEL_ID` 固定为该 LLM 端点支持的模型标识；省略时沿用研究模型，实际标识会写入 JSON。四组实验共用同一份配置与代码，关闭笔记以免历史笔记影响后续阶段。
 
-# 1) 优化前基线（关闭并行/扩展/重排/缓存）
-uv run python -m eval.run_bench --phase before
+先跑离线检查，再按预算选择在线实验。以下命令在 PowerShell 和 Bash 中通用，各输出路径应使用新的文件名。
 
-# 2) 优化后（全部开启，冷缓存）
-uv run python -m eval.run_bench --phase after
-
-# 3) 优化后二次运行：确定性重放 after 的任务清单 + 扩展查询（缓存已热 → 隔离缓存收益）
-uv run python -m eval.run_bench --phase after_warm \
-    --replay eval/results/after_XXX.json
-
-# 3b) 受控并行化探针（排除 LLM 延迟噪声，同批查询串行 vs 4 线程）
-uv run python -m eval.parallel_probe --replay eval/results/after_XXX.json
-
-# 4) 生成对比报告 + 简历 bullet
-uv run python -m eval.compare \
-    --before "eval/results/before_*.json" \
-    --after "eval/results/after_*.json" \
-    --after-warm "eval/results/after_warm_*.json" \
-    --parallel-probe "761.2,301.6" \
-    --out eval/results/comparison.md
+```text
+uv run python -m unittest -v tests.test_eval
+uv run python -m eval.run_bench --help
+uv run python -m eval.compare --help
 ```
 
-常用参数：`--topics 1-2`（子集）、`--max-topics N`、`--skip-judge`（省钱，只跑研究）、
-`--cache-clear`（清空共享缓存，before 前务必清）。
+离线回归验证异常判定、评审格式、分母、查询重放及探针计时资格。后续命令会消费真实搜索和模型额度。可先做单主题冒烟：
 
-**何时用 `--replay`**：after_warm 若重新规划，LLM 每次生成的任务/扩展查询都不同，跨运行缓存
-命中率≈0，无法隔离缓存收益。用 `--replay after_XXX.json` 会把 after 的**任务清单与扩展查询逐条
-重放**（跳过规划/扩展），使冷/热缓存对比落在**同一检索负载**上——这才是干净的缓存基准。
+```text
+uv run python -m eval.run_bench --phase after_nocache --topics 1 --out eval/results/smoke_v2.json
+```
 
-**模型兜底链**：DashScope 免费额度按模型独立（耗尽时报 403 `AllocationQuota.FreeTierOnly`）。
-`run_bench` 启动会探测当前模型，中途遇 403 自动沿链切换：
-`LLM_MODEL_ID → qwen3.7-flash-2026-07-15 → qwen3.8-flash`（用 `LLM_MODEL_FALLBACK_CHAIN` 覆盖）。
-judge 打分失败不会丢掉研究报告，之后可用 `--rejudge` 补齐。
+打开 JSON，确认 `research_status=ok`、`planning_fallback=false`、`report_fallback=null`，每个任务有检索语句、带 ID/URL/摘录的 `sources`，`judge.scores` 有五项 1–5 的整数，`judge.rationale` 有五项非空理由。人工抽查报告里两三处具体事实，将引用 ID 和断言与对应摘录对照。分数表示模型在提供材料范围内的判断。
 
-**中途换 judge 模型**：研究部分是昂贵开销、判分只是轻量重算，不必重新跑研究——
-用 `uv run python -m eval.run_bench --rejudge eval/results/before_X.json` 即可用
-当前 JUDGE_MODEL_ID 重打分（产出 `before_X_rejudged.json`）。
+## 2. 固定任务规划，对比无缓存检索配置
 
-## 测量口径与已知混淆
+本基准在全部阶段显式设置 `adaptive_research=false`、`max_web_research_loops=1`，记录单轮内查询扩展、并发与重排的效果。评估按证据缺口追加检索时，在独立的 API 验收中启用 `ADAPTIVE_RESEARCH=true` 并设定 2 或 3 轮上限，分别检查同步响应的任务记录和 SSE 的轮次事件。具体操作见根目录测试文档。
 
-- **端到端耗时被单次 LLM 调用延迟主导**（thinking 模型单条调用可在 2.8~25 分钟间波动），
-  before↔after 的 e2e 对比**不**作为并行化证据；并行化请用 `parallel_probe.py` 的受控探针。
-- before 阶段使用 qwen3.7-flash，after/after_warm 因配额耗尽切到 qwen3.7-flash-2026-07-15
-  （同 key、同系列快照）；judge 全程 qwen3.8-flash。跨阶段质量对比含有该模型差异，报告需注明。
-- after↔after_warm（replay）是唯一严格可控的对照：完全相同的研究负载，仅缓存冷热不同。
+```text
+uv run python -m eval.run_bench --phase before --out eval/results/before_v2.json
+uv run python -m eval.run_bench --phase after_nocache --plan-from eval/results/before_v2.json --out eval/results/after_v2.json
+uv run python -m eval.compare --before eval/results/before_v2.json --after eval/results/after_v2.json --out eval/results/paired_v2.md
+```
 
-## 目录
+| 阶段 | 任务并发 / 子查询并发 | 查询扩展 | 词面重排 | 缓存 |
+| --- | --- | --- | --- | --- |
+| before | 关闭 / 关闭 | 每任务 1 条原查询 | 关闭（仍按 URL 去重） | 关闭 |
+| after_nocache | 开启 / 开启 | 每任务目标 3 条，扩展失败可降级 | 每任务最多 6 条 | 关闭 |
+| after | 开启 / 开启 | 同上 | 同上 | 从空缓存开始 |
+| after_warm | 开启 / 开启 | 重放 after 的实际查询 | 同上 | 复用对应冷启动的缓存 |
 
-- `topics.json` — 基准主题集（易/中/难/长尾）
-- `run_bench.py` — 跑一个阶段（支持 `--replay`/`--rejudge`/模型兜底链）并落盘 JSON
-- `judge.py` — 五维打分器
-- `parallel_probe.py` — 串行 vs 并行检索延迟的受控探针（无 LLM）
-- `compare.py` — 聚合对比，输出 Markdown + 简历 bullet
-- `results/` — 输出目录（JSON 与对比报告）
+`--plan-from` 复用任务 ID、标题、研究意图和原查询，每组仍执行各自的检索策略。这样可以观察同一任务清单的候选数、保留数和报告评分。两种配置同时改变多项因素，分差只能描述这组配置的合并效果。before 的端到端耗时包含规划，当前 after_nocache 命令跳过规划。需要连规划也纳入考察时，另开输出路径，省略 `--plan-from` 并注明两侧模型可能生成不同的任务数。
 
-## 指标口径
+`topics.json` 包含 4 个主题。每个阶段逐主题原子落盘。只要出现降级、研究失败或 judge 异常，命令就返回非零退出码；检查已保存记录的 `research_status`、`status_reason` 和 `judge_error`。单任务规划兜底、报告降级、部分任务缺证据、子查询派发失败或实际扩展条数不足均会影响研究完成状态。降级和失败都保留在分母明细中，计时仅聚合两侧都成功的主题。若 before 中部分主题无可重放计划，先保留完整原始记录，再用 `--topics` 选取双方共有的成功主题继续实验，例如 `--topics 1-2,4`；对比表会显示其余 ID 的状态。相同原因适用于热缓存重放。
 
-| 指标 | 含义 |
+比较器核对研究模型、端点指纹、代码摘要和搜索后端，评分还要求 judge 模型、端点指纹、量表版本一致且两侧分数完整。结果显示配对主题数、逐主题入选状态及五维绝对分差。仅有四个主题时，先报告样本量与每个主题的分数；若要估计稳定收益，应扩充预先选定的主题并在不同时间重复配对。每次都保留全部结果，包括失败样本。
+
+**Token 口径。** 对比表显示各侧“供应商返回用量的调用数 / 研究模型总调用数”。两侧入表主题的每次研究模型调用都成功，且都返回完整输入、输出 token 时，表中才汇总实际用量。任一侧有缺失时，两栏实际值均标为“缺失”，可分别查看覆盖率和原始 JSON 的 `metrics.llm_usage`。规划、查询扩展、总结、报告及工具循环中的模型调用按当轮实际发生情况计入。重放跳过的阶段没有对应调用。评审使用独立客户端，judge token 和搜索费用需另行核算。
+
+研究角色在同步入口内部也使用流式模型响应。供应商支持返回流式用量时，可以在两阶段运行前均配置 `LLM_STREAM_USAGE=true`。该选项默认关闭。计数以应用发起的模型调用为单位，SDK 内部重试不会拆分计数。保留的字符估计行仅覆盖总结和报告的部分输入输出，最终扣费以供应商账单为准。
+
+## 3. 只重评已有报告
+
+```text
+uv run python -m eval.run_bench --rejudge eval/results/before_v2.json --out eval/results/before_j2.json
+uv run python -m eval.run_bench --rejudge eval/results/after_v2.json --out eval/results/after_j2.json
+uv run python -m eval.compare --before eval/results/before_j2.json --after eval/results/after_j2.json --out eval/results/paired_j2.md
+```
+
+同一 judge 读取保存的报告、来源 ID、URL 和网页摘录。总摘录预算为 18,000 字符，均摊到所有来源，每条最多取前 800 字符。此次重评只调用 judge。若 judge 连续返回不合格的 JSON，保留研究记录并写入 `judge_error`；缺分不折算成 0 分或 1 分。若需先降低成本，生成研究记录时可加 `--skip-judge`。
+
+## 4. 独立测量检索批次并发
+
+```text
+uv run python -m eval.parallel_probe --replay eval/results/after_v2.json --workers 4 --runs 2 --out eval/results/probe_v2.json
+uv run python -m eval.compare --before eval/results/before_v2.json --after eval/results/after_v2.json --parallel-probe eval/results/probe_v2.json --out eval/results/paired_with_probe_v2.md
+```
+
+探针提取成功主题的实际查询、按首次出现顺序去重，单线程和多线程分别对同一清单直接调用搜索。轮次交替串行/并行的先后顺序，不调用 LLM 或本地检索缓存。若查询数为 Q，重复 R 轮，将派发 2 × Q × R 次搜索。使用固定后端（如 tavily）；使用会动态选后端的配置会影响归因。
+
+查看 `rounds` 中各批次的 `wall_seconds`、失败查询序号、后端和结果数量。如果每个查询在每次测量中都返回了候选且后端一致，才输出成对加速比的中位数。缺结果、异常或后端变化将保留原始批次并返回非零。该探针衡量同一查询清单的批次墙钟时间；任务并发和端到端报告生成时间需要单独设计实验。
+
+### 共享在途查询的独立测量
+
+并发任务恰好发出相同查询时，检索管道会共享仍在进行的请求。可以用以下离线对照，独立测量该行为造成的派发次数与批次耗时变化。
+
+```text
+uv run python -m eval.coalescing_probe --runs 5
+```
+
+两组都关闭缓存、使用 4 个检索槽，4 个同时启动的任务各检索 2 条公共查询和 1 条专属查询。模拟后端为每次派发增加 100 毫秒等待；每对交替执行两种顺序，核对所有任务最终的有序证据相同，输出每轮实际派发数与墙钟时间。真实主题中的收益取决于相同查询是否同时在途。运行记录中的 `search.coalesced` 表示共享请求次数，`cache_hits` 表示持久缓存命中，`skipped` 表示取消后未派发的逻辑查询。
+
+## 5. 冷缓存与热缓存
+
+```text
+uv run python -m eval.run_bench --phase after --plan-from eval/results/before_v2.json --out eval/results/cold_v2.json
+uv run python -m eval.run_bench --phase after_warm --replay eval/results/cold_v2.json --out eval/results/warm_v2.json
+uv run python -m eval.compare --before eval/results/before_v2.json --after eval/results/cold_v2.json --after-warm eval/results/warm_v2.json --out eval/results/cache_v2.md
+```
+
+冷启动默认使用输出文件旁的 `cold_v2.cache.json`，保持原样直到热启动完成，并在缓存 TTL 内运行。热启动核对缓存文件摘要，按照冷启动的实际任务和所有子查询依次交给同样的检索流程。也可两次都传同一个 `--cache-file`。比较 `metrics.search.real_calls`、`cache_hits` 与命中率。冷启动过程中同一查询仍可能命中本轮早先的结果，热启动也可能受 TTL 或不可缓存结果影响。热启动跳过规划与查询扩展，端到端耗时还包含总结和报告模型耗时。
+
+## 6. 核对历史简历数字
+
+2026-09-10 的比较报告和探针文本保存在 `eval/results`。公开仓库分发归档摘要；逐主题原始 JSON 属于本地评测产物。以下数值来自归档摘要。
+
+| 旧说法 | 原记录的测量口径 |
 | --- | --- |
-| 端到端耗时 | `run()` 全程 wall-clock（plan + 任务 + 报告） |
-| 真实搜索调用 | 实际打到 Tavily 的次数（缓存命中不计） |
-| 缓存命中率 | `命中 / (真实 + 命中)` |
-| 估计输入/输出 token | 按 `字符数 / 4` 估算，仅用于**相对**对比 |
-| 重排前后结果数 | 扩展合并去重后 vs 相关性截断后 |
-| 检索关键路径 | `tasks[].search_wall_seconds`：一条任务检索扇出的 wall-clock |
-| 五维评分(1-5) | LLM-as-Judge：覆盖度 / 忠实度 / 引用 / 结构 / 深度，temperature=0 |
+| 平均检索耗时下降 60% | 39 条查询的独立批次探针，串行与 4 线程各两轮取最好值，761.193 秒与 301.607 秒，批次耗时下降 60.4%。旧探针未要求每条查询成功并记录成功数。 |
+| 综合均分 4.20 → 4.45 | 4 个主题的旧量表结果，优化组第 4 个主题发生单任务兜底。旧分析中剔除该主题后为 3 对，均分 4.33 → 4.53。两阶段的其余任务规划也不完全相同。 |
+| 引用、忠实度各提高 0.5 分 | 四主题总体分差为各 +0.50；三对样本的引用和忠实度分差分别为 +0.67 和 +0.33。旧评审只看到来源概览。 |
+| 没有引入额外 token | 原统计按字符数 / 4 估算总结和报告的部分输入输出，未覆盖规划、LLM 查询扩展、工具回合和评审。需以供应商返回的全链路 usage、计费记录及检索调用成本核实。 |
 
-> `search_seconds` 是各子查询延迟的**求和**，并行后不变，**不能**用来说明并行收益；
-> 能说明的是 `search_wall_seconds`（关键路径）。两者之比即实际并行度，越接近 1 越满。
-> 例：4 主题实跑中 after 的 12 个任务 wall 合计 381.1s、sum 合计 574.5s → **1.51×**，
-> 同批 before 任务恒为 1.00×（单 query 串行，自洽性检验）。
->
-> ⚠️ 失败的子查询不计入 `search_seconds`（其耗时仍进 wall），所以 `sum/wall` 是
-> 实际并行度的**下界**；个别任务会因此出现 wall > sum（如 wall=93.8 / sum=55.2）。
-
-## before 到底关了什么
-
-| 开关 | before | after |
-| --- | --- | --- |
-| `parallel_tasks` | 关（串行） | 开 |
-| `parallel_subqueries` | 关（子查询逐个发） | 开（并发扇出） |
-| `query_expansion` | 关（单 query） | 开（3 个） |
-| `rerank_top_k` | 0（不重排） | 6 |
-| `semantic_cache` | 关 | 开（JSON 持久化） |
-
-## 三个 after 变体怎么选
-
-| 阶段 | 差异 | 用途 |
-| --- | --- | --- |
-| `after_nocache` | `semantic_cache=False`，其余全开 | **只验证检索优化**（并行+扩展+重排），收益不会被缓存冒领 |
-| `after` | 全开，冷缓存 | 含缓存的完整 after |
-| `after_warm` | 同 after + `--replay`，热缓存 | 唯一严格可控的缓存对照 |
-
-`compare.py --after-warm` 可选；只做 before↔after_nocache 时省掉即可。
-`--before/--after/--after-warm` 都接受 glob，注意同目录有多个 JSON 时会取
-最新匹配的一个。
-
-## 成本估算（量级，实际随网络波动）
-
-LLM 调用：每主题 ≈ 规划 1 + 扩展 1 + 总结 N + 报告 1 + judge 1；
-搜索：每主题优化前 N 次、优化后 ≤ 3N 次但可命中缓存。
-4 主题 × 2 阶段约 150~250 次 API 调用、20~40 分钟。
-
-## 目录
-
-- `topics.json` — 基准主题集（易/中/难/长尾）
-- `run_bench.py` — 跑一个阶段并落盘 JSON
-- `compare.py` — 聚合对比，输出 Markdown + 简历 bullet
-- `judge.py` — 五维打分器
-- `results/` — 输出目录（JSON 与对比报告）
+返回复验结果时，附上 `before_v2.json`、`after_v2.json`、`paired_v2.md`，若做了并发或缓存实验再附相应 JSON。保留运行日期、Python 版本、模型标识、搜索后端和原始错误类别。配置中的密钥无需提供。

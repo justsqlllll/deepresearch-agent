@@ -2,9 +2,15 @@
 
 __version__ = "0.0.1"
 
-from .agent import DeepResearchAgent
-from .config import Configuration, SearchAPI
-from .models import SummaryState, SummaryStateInput, SummaryStateOutput, TodoItem
+from deep_research_agent import (
+    Configuration,
+    DeepResearchAgent,
+    SearchAPI,
+    SummaryState,
+    SummaryStateInput,
+    SummaryStateOutput,
+    TodoItem,
+)
 
 __all__ = [
     "DeepResearchAgent",

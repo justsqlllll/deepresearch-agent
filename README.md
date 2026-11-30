@@ -1,262 +1,102 @@
-# Deep Research Agent (LangGraph 版)
+# Deep Research Agent
 
-基于 **LangGraph** 构建的自动化深度研究智能体。输入一个研究主题，系统自动完成
-**规划 → 多轮检索 → 逐任务总结 → 生成结构化研究报告** 全流程，并通过 SSE 实时
-向前端推送任务进度、来源、工具调用记录和最终报告。
+打开工作台，输入研究主题，即可按任务查看查询、来源和阶段总结。报告中的引用可直接打开对应的网页摘录，最终报告支持导出 Markdown。工作台、FastAPI 接口和 SSE 事件流由同一进程提供。
 
-本项目是 HelloAgents 版 `helloagents-deepresearch/backend` 的 **框架迁移版**：把原来基于
-HelloAgents 的 Agent/LLM/工具层整体换成 LangGraph + LangChain，`services/`、`eval/`、
-前端契约（SSE 事件格式、笔记落盘格式）保持不变。两个版本可以用同一套基准并排做 A/B 对比。
+项目沿用 HelloAgents 深度研究后端的角色设计与文本工具协议。当前实现使用 LangGraph、LangChain 和兼容 OpenAI 的模型端点。
 
----
+主要变更和实测数据见[更新日志](CHANGELOG.md)。
 
-## 1. 运行原理（三阶段 + 三 Agent）
+## 运行一次研究
 
-```
-用户输入研究主题
-      │
-      ▼
-┌─────────────────────┐
-│ ① 规划阶段  TODO Planner  │  把主题拆成 3~5 个待办任务（title/intent/query）
-└─────────────────────┘
-      │
-      ▼
-┌─────────────────────┐
-│ ② 执行阶段  SearchTool + Task Summarizer ── 并发执行每个任务：
-│   检索(duckduckgo/tavily/...) → 总结 → 用 NoteTool 写笔记到 notes/
-└─────────────────────┘
-      │
-      ▼
-┌─────────────────────┐
-│ ③ 报告阶段  Report Writer     │  整合所有任务总结/来源，生成 Markdown 报告
-└─────────────────────┘
-      │
-      ▼
-最终报告（页面右侧实时展示）+ 报告写入 notes/ 目录
+使用 Python 3.10+ 和 uv，在项目根目录执行。首次复制配置后，填入模型端点、模型名和搜索凭据。在 Windows 上可用 `Copy-Item .env.example .env`，在 Linux 或 macOS 上可用 `cp .env.example .env`。已有本地配置时直接编辑。
+
+```bash
+uv sync --locked
+uv run --locked python -m main
 ```
 
-三个 Agent（研究规划专家 / 任务总结专家 / 报告撰写专家）都是 `ResearchAgent`，
-每次 `note` 工具调用都会被记录并推送前端。
+如果这份 Windows 工作区已配置 `.venv-win`，在项目根目录打开 PowerShell，直接使用该环境启动服务。服务在当前终端运行，按 `Ctrl+C` 停止。
 
-## 2. 目录结构
-
-```
-deepresearch-agent/
-├── .env                      # 本地配置（密钥，已 gitignore）
-├── pyproject.toml            # 依赖（uv 管理）
-├── uv.lock                   # 锁定版本
-├── src/
-│   ├── main.py               # FastAPI 入口（/research、/research/stream、/healthz）
-│   ├── config.py             # 配置加载（.env → 环境变量）
-│   ├── agent.py              # DeepResearchAgent 核心协调器（装配层，无框架细节）
-│   ├── models.py             # TodoItem / SummaryState 等数据模型
-│   ├── prompts.py            # 三个 Agent 的系统提示词
-│   ├── runtime/              # ★ 框架层：唯一依赖 LangGraph/LangChain 的地方
-│   │   ├── llm.py            #   ResearchLLM —— ChatOpenAI 门面（invoke/stream）
-│   │   ├── agent.py          #   ResearchAgent —— LangGraph StateGraph 工具循环
-│   │   ├── tools.py          #   AgentTool / ToolRegistry / [TOOL_CALL:...] 解析
-│   │   ├── note_tool.py      #   NoteTool —— 笔记读写（落盘格式与原版一致）
-│   │   └── search.py         #   SearchTool —— tavily / duckduckgo / searxng 等后端
-│   └── services/             # 业务逻辑：planner / summarizer / reporter / 检索 / 缓存 / 重排
-├── tests/                    # 单测（无网络依赖，无 pytest）
-└── eval/                     # LLM-as-Judge 评测框架（见 eval/README.md）
+```powershell
+.\.venv-win\Scripts\python.exe -m main
 ```
 
-## 3. 框架层做了什么（迁移要点）
+默认在 [本机工作台](http://127.0.0.1:8000/) 提交研究。通过 API 调用时可在 `/docs` 打开 `POST /research`，发送如下请求。完整验收流程见 [测试与复验指南](TESTING.md)。
 
-原来 `src/agent.py` 直接 `from hello_agents import HelloAgentsLLM, ToolAwareSimpleAgent`，
-框架细节散落在装配代码里。现在所有框架依赖被收敛到 `src/runtime/`，其余代码只认
-`ResearchLLM` / `ResearchAgent` / `AgentTool` 三个接口。
+```json
+{"topic": "城市污水回用的主要处理工艺与监测指标", "search_api": "tavily"}
+```
 
-| 原 (HelloAgents 0.2.9) | 现 (LangGraph 1.x + LangChain 1.x) |
+| 模式 | 适合的问题 | 执行方式 |
+| --- | --- | --- |
+| 标准研究（`standard`） | 多角度比较、需要梳理证据缺口的研究 | 规划多个子任务、并行搜索、逐任务总结、综合写作 |
+| 快速概览（`brief`） | 窄问题、需要先判断是否值得深挖的主题 | 围绕原题执行一轮检索，最多 2 条查询和 4 份证据，将摘录直接交给报告模型 |
+
+两种 HTTP 入口均可在 JSON 中传入 `"research_mode":"brief"`。请求省略此字段时使用服务配置，默认 `standard`。
+
+也可以通过已安装的 Python 包调用相同的工作流。
+
+```python
+from deep_research_agent import DeepResearchAgent
+
+result = DeepResearchAgent().run("城市污水回用的主要处理工艺与监测指标")
+print(result.report_markdown)
+for task in result.todo_items:
+    print(task.title, task.status, [source["id"] for source in task.sources])
+```
+
+## 执行路径
+
+1. **研究规划。** 规划角色按主题生成目标为 3–5 项的任务清单。代码验证标题、意图和查询，过滤空值及重复查询，最多接收五项。无有效任务时，以原主题执行基础检索并记录 `planning_fallback`。
+2. **并发检索。** 协调器通过线程池调度任务。首轮将原查询扩展为最多三条，按输入顺序合并结果，规范化 URL 去重，以中英文词面相关性排序，默认每任务保留六条。独立任务共享本次运行的搜索并发配额。Tavily 可返回提取的正文，DuckDuckGo 和 SearXNG 使用索引摘要。
+3. **按缺口追问。** 默认执行一轮扩展检索。开启 `ADAPTIVE_RESEARCH` 后，模型根据已有证据判断是否需要补充资料，每个追加轮次只发一条新查询。系统限制每个任务的总轮数，最后合并各轮候选并重排。任务记录和 SSE 事件可用于检查追加查询与提前停止的原因。
+4. **总结与引用。** 每条入选来源保存标题、URL、文本摘录和任务内编号，如 `T2-S3`。任务总结与报告撰写角色使用这些材料，均没有可执行工具。报告角色输出“陈述 + 来源编号”，程序校验编号、渲染四个正文小节及参考来源。缺资料、总结失败及写作降级会体现在任务状态、报告或降级字段中。
+5. **工具与笔记。** LangGraph 的 `model → tools → model` 条件边执行规划角色的工具调用，每次调用独立维护对话状态，最多回到工具节点三轮。启用笔记时，协调器将任务与最终报告写入本次运行专属目录，SSE 按实际调用发出 `tool_call`。
+
+正文引用编号可以追溯到本次检索时保存的摘录。判断一个来源能否支持具体论断，需要再对照摘录或原文。
+
+## HTTP 接口
+
+| 入口 | 可观察结果 |
 | --- | --- |
-| `HelloAgentsLLM.think()` | `ResearchLLM.stream()` / `.invoke()`，内部 `ChatOpenAI` |
-| `ToolAwareSimpleAgent` | `ResearchAgent`，显式 `StateGraph`（model ⇄ tools 循环） |
-| `ToolRegistry.register_tool` | `ToolRegistry.register`（`AgentTool` 基类） |
-| `NoteTool` / `SearchTool` | 同名重实现，落盘/返回格式逐字保留 |
-| `src/patches.py`（monkeypatch 空 choices 块） | **已删除** —— 设 `stream_usage=False` 从根上避免 |
+| `GET /` | 研究工作台，支持流式进度、停止当前请求、引用溯源和报告导出 |
+| `GET /healthz` | 进程存活时返回 `{"status":"ok"}` |
+| `POST /research` | 返回 `report_markdown`、`todo_items`、`telemetry`、`planning_fallback` 和 `report_fallback` |
+| `POST /research/stream` | 每条 SSE 消息的 `data` 是一个 JSON 对象。可用浏览器 `fetch` 或流式 HTTP 客户端读取 POST 响应 |
 
-**保留不变**：`[TOOL_CALL:<name>:<JSON>]` 文本工具协议（提示词与前端都依赖它）、
-SSE 事件字段、笔记 frontmatter 与 `ID: <note_id>` 返回格式、`eval/` 全部命令。
+典型事件为 `status`、`todo_list`、`task_status`、`sources`、`task_summary_chunk`、`final_report`、`done`。开启对应功能时还会收到研究轮次、笔记及工具事件。客户端用 `task_id` 或 `stream_token` 归并交错的任务事件。连接空闲时服务会发送 SSE 注释心跳。连接中断时取消未开始的任务，在途供应商调用可能持续到返回或超时。
 
-**顺带修掉的两个真实缺陷**（原版存在）：
+主题去除首尾空白后须为 1–2000 字符。两个研究端点共享进程内运行名额，满额返回 HTTP 429 及 `Retry-After`。已建立的流发生运行级错误时，以 `error` 事件终止。某项任务失败时仍可收到其他任务的成果，应同时查看每项 `status` 和降级字段。
 
-1. **流式路径不落笔记**：原 `SimpleAgent.stream_run()` 只转发 token，**从不执行工具**，
-   于是流式模式下模型发出的 `[TOOL_CALL:note:...]` 只被展示后丢弃，任务笔记从未写入。
-   新的 `ResearchAgent.stream_run()` 跑完整工具循环（`tests/test_runtime_agent.py`
-   有回归用例）。对前端的效果是：任务状态里终于会出现 `note_id`。
-2. **`_to_messages` 崩溃**：迁移过程中发现 Agent 把 LangChain `BaseMessage` 对象传给了
-   只认 dict 的转换函数，真实调用会 `AttributeError`。已改为两者都接受。
+达到研究总时限时，同步接口返回 HTTP 504，已建立的 SSE 返回终止事件 `error`。两种响应均包含 `code`、`detail` 和 `partial`，可从中恢复已收到的任务状态、证据与可用报告。服务在仍占用资源的上游调用退出后释放并发名额；页面上的“停止研究”会关闭当前连接。
 
-### 3.1 为什么不用 `create_react_agent` / `bind_tools`
+## 主要配置
 
-现有提示词（`prompts.py`、`services/notes.py`、`services/reporter.py`）都是围绕
-`[TOOL_CALL:...]` 文本协议写的，前端也按这个协议渲染工具调用日志。若改成原生
-function calling，模型可能**两种形式都发**，导致同一次调用被执行两遍。因此这一轮
-保留文本协议，只把执行引擎换成 LangGraph；原生 function calling 留作后续演进项。
+模型配置、搜索凭据和本机地址示例见 [.env.example](.env.example)。配置从当前工作目录的 `.env` 读取，同名进程环境变量优先。直接构造 `Configuration(...)` 可在 Python 中显式传参。
 
-## 4. 优化特性（P2 并行 + P3 检索增强 + P1 评测基线）
-
-这些优化在迁移中**原样保留**（`services/` 未改动业务逻辑），配套 LLM-as-Judge
-评测框架（`eval/`）用数据证明收益：
-
-| 特性 | 做法 | 实测数据（4 主题基准） |
+| 环境变量 | 默认值 | 作用 |
 | --- | --- | --- |
-| **任务级并行** | 非流式路径用 `ThreadPoolExecutor` 并发执行全部任务 | 受控探针（同一 39 条真实查询、无 LLM）：检索耗时 **761.2s → 301.6s（2.52× / -60%）** |
-| **子查询并行** | 同一任务的 3 个扩展查询并发发出，而非逐个串行 | 4 主题实跑（topic-01~03、12 个任务）：检索关键路径 **574.5s → 381.1s（1.51×）**，before 侧自洽为 1.00×；指标见 `tasks[].search_wall_seconds` |
-| **查询扩展** | 每任务 1 个 query 扩为 3 个互补子查询检索后合并 | 候选检索结果 **86 → 185（+115%）** |
-| **相关性重排** | URL 去重后按词面重叠打分排序，只保留 top-k | top-6/任务，候选 185 → 保留 78；估计输入 token **-4.2%** |
-| **语义缓存** | 归一化 query 精确/Jaccard 相似匹配，跨运行 JSON 持久化 | 同一负载冷→热缓存：Tavily 调用 **27 → 0（-100%）**，平均端到端 **1068s → 138s（-87%）** |
-| **评测基线** | 4 个标准主题 + 五维评分自动打分 | 同一 judge 模型跨阶段打分 |
+| `MAX_CONCURRENT_RUNS` | 4 | 每个服务进程同时接纳的研究请求上限 |
+| `RESEARCH_TIMEOUT_SECONDS` | 600 | HTTP 研究请求总时限（秒），覆盖规划、检索、总结及成文 |
+| `PARALLEL_TASKS` / `PARALLEL_SUBQUERIES` | true / true | 分别控制跨任务和首轮多查询并行 |
+| `MAX_PARALLEL_TASKS` | 4 | 每次研究的任务线程上限、检索调度的同时在途上限 |
+| `QUERY_EXPANSION` / `EXPANSION_QUERIES` | true / 3 | 启用首轮查询扩展，以及含原查询的目标条数 |
+| `RERANK_MODE` / `RERANK_TOP_K` | lexical / 6 | 词面重排及截断，K 为 0 时仅去重 |
+| `ADAPTIVE_RESEARCH` / `MAX_WEB_RESEARCH_LOOPS` | false / 3 | 是否追问证据缺口，以及含首轮在内的轮数上限（1–3） |
+| `SEMANTIC_CACHE` / `CACHE_TTL_HOURS` | true / 48 | 开关沿用旧名称。运行时按规范化查询、搜索后端、正文模式精确命中，JSON 缓存通过文件锁和原子替换持久化 |
+| `ENABLE_NOTES` / `NOTES_WORKSPACE` | true / ./notes | 保存每次运行的任务与报告笔记 |
+| `LLM_STREAM_USAGE` | false | 兼容端点可请求流式用量。遥测记录供应商返回的 token 数及有计量的调用数，包含规划、扩展、研究、报告的模型调用 |
 
-**测量纪律**：端到端耗时被单次 thinking-LLM 调用延迟主导，因此 before↔after 的 e2e
-不作为并行化证据（并行化见 `parallel_probe.py` 受控探针）；after↔after_warm 经
-`--replay` 重放相同任务与查询，是唯一严格可控的缓存对照。
+## 搜索与推理优化
 
-**关于 `search_seconds` vs `search_wall_seconds`**：前者是每个子查询延迟的**求和**，
-并行之后它不会变小（总工作量没变），所以它**不能**用来说明并行收益；后者是一条任务
-检索扇出的**关键路径**，才是并行度真正影响的数字。两者之差就是并行度：比值越接近 1
-说明扇出越满。
+- **合并规划与查询扩展。** 规划器随每个任务返回首轮查询。验证条数、长度和去重结果后直接执行，旧格式或不完整的计划自动走逐任务扩展。固定 4 个任务、每项 3 条相同查询的离线对照中，模型调用从 10 次降为 6 次，两组调用检索器的查询及顺序一致。[回归用例](tests/test_planned_queries.py)
+- **合并在途查询。** 同一次运行内，相同后端、检索模式、轮次及规范化查询可以共享正在执行的请求。独立记录实际搜索调用、缓存命中、在途合并及取消跳过。4 个并发任务各含 2 条公共查询和 1 条独有查询，在关闭缓存、模拟每次检索等待 100 ms 的五轮配对测试中，每轮上游派发从 12 次降至 6 次，批次耗时中位数从 303.1 ms 降至 202.6 ms。收益随重复率变化。[探针及复验口径](eval/README.md)
+- **减少流式更新开销。** 每个任务的首段摘要立即推送。连续到达的小块文本按累计字符数或到达时间合并，结束时补发尾段；来源、任务状态和终止事件独立传输。模型调用延迟及网络抖动应分别测量。
 
-> 子查询并行只改「何时发出请求」，不改「发出哪些请求」——查询列表、合并顺序、
-> 去重与重排输入都逐字节不变，因此它是纯延迟优化，不影响报告质量。`tests/test_pipeline_parallel.py`
-> 里有专门的用例锁住这一点（乱序完成仍按 query 顺序合并）。
+2026-11-30 在 Windows 本机使用 DeepSeek 和 Tavily 对同一个 Python venv 问题各运行一次，两次搜索缓存命中均为 0。标准研究完成 5 项任务，耗时 204.391 秒，发起 15 次搜索和 8 次模型调用，保留 30 条来源记录；快速概览完成 1 项任务，耗时 14.813 秒，发起 2 次搜索和 1 次模型调用，保留 4 条来源记录。两份报告均通过引用编号验收。这个样本展示模式之间的速度与范围取舍，跨主题平均延迟和质量分数需要独立的配对评测。
 
-### 4.1 `.env` 优化开关
+## 评测与历史数据
 
-| 变量 | 默认 | 说明 |
-| --- | --- | --- |
-| `PARALLEL_TASKS` | `true` | 任务级并行（P2） |
-| `MAX_PARALLEL_TASKS` | `4` | 并发任务数上限，同时是单任务子查询扇出的上限 |
-| `QUERY_EXPANSION` | `true` | 查询扩展（P3） |
-| `PARALLEL_SUBQUERIES` | `true` | 单任务内子查询并发发出（P2 补完） |
-| `EXPANSION_QUERIES` | `3` | 每任务总查询数（含原 query） |
-| `RERANK_TOP_K` | `6` | 重排保留条数（`0` 关闭重排） |
-| `RERANK_MODE` | `lexical` | 词面打分重排（预留 `none`） |
-| `SEMANTIC_CACHE` | `true` | 语义缓存（P3） |
-| `CACHE_PATH` | `./search_cache.json` | 缓存持久化文件 |
-| `CACHE_TTL_HOURS` | `48` | 缓存有效期 |
+运行 `uv run --locked python -m pytest -q` 执行离线回归。在线实验支持固定规划、冷热缓存回放、独立搜索并发探针，以及对同一批报告重新评分。五维评审读取报告及来源摘录，比较器列出有效配对样本、降级与失败记录。实验配置和结果判读见 [评测说明](eval/README.md)。
 
-### 4.2 跑量化对比基准
-
-```bash
-uv run python -m eval.run_bench --phase before        # 全关，基线
-uv run python -m eval.run_bench --phase after_nocache # 全开但**关掉缓存**
-uv run python -m eval.run_bench --phase after         # 全开，冷缓存
-uv run python -m eval.run_bench --phase after_warm --replay eval/results/after_*.json
-uv run python -m eval.parallel_probe --replay eval/results/after_*.json
-uv run python -m eval.compare --before "eval/results/before_*.json" \
-    --after "eval/results/after_*.json" --after-warm "eval/results/after_warm_*.json" \
-    --parallel-probe "47.0,11.4" --out eval/results/comparison.md
-```
-
-**不想把收益记在缓存头上时用 `--phase after_nocache`**：它与 `after` 唯一差别是把
-`semantic_cache` 钉死为 `False`，所以 before↔after_nocache 的差距只来自并行、查询扩展
-和重排三项，缓存贡献为零。`compare.py` 的 `--after-warm` 是可选的，不做缓存对照时省掉即可。
-
-详见 [`eval/README.md`](eval/README.md)。
-
-## 5. 环境要求
-
-- Python ≥ 3.10（本项目已在 Python 3.13 上验证）
-- [uv](https://docs.astral.sh/uv/)
-
-```bash
-uv sync      # 安装依赖（含 dev 组的 ruff）
-```
-
-## 6. 快速开始
-
-### 第 1 步：配置 LLM
-
-后端从 `.env` 读取配置（`config.py` 里已 `load_dotenv()`，改完重启即可）。
-思考型模型生成大报告实测需 50s+，建议在 `.env` 设 `LLM_TIMEOUT=300`。
-
-```bash
-nano .env
-#   LLM_PROVIDER  = custom
-#   LLM_MODEL_ID  = 你的模型名（如 qwen-plus / deepseek-chat / gpt-4o-mini）
-#   LLM_API_KEY   = 你的 API Key
-#   LLM_BASE_URL  = 兼容 OpenAI 的地址（如 https://api.deepseek.com/v1）
-```
-
-| 服务方 | LLM_MODEL_ID 示例 | LLM_BASE_URL |
-|---|---|---|
-| 阿里云 DashScope | `qwen-plus` | `https://dashscope.aliyuncs.com/compatible-mode/v1` |
-| DeepSeek | `deepseek-chat` | `https://api.deepseek.com/v1` |
-| OpenAI | `gpt-4o-mini` | `https://api.openai.com/v1` |
-| Moonshot | `moonshot-v1-8k` | `https://api.moonshot.cn/v1` |
-
-搜索后端在大陆网络下 **DuckDuckGo 不可达**，推荐 **Tavily**（免费 key 每月约
-1000 次）：填 `TAVILY_API_KEY` 并设 `SEARCH_API=tavily`。
-
-### 第 2 步：启动后端
-
-```bash
-uv run python src/main.py
-# 看到 "Uvicorn running on http://0.0.0.0:8000" 即成功
-curl http://localhost:8000/healthz   # {"status":"ok"}
-```
-
-> 依赖已装好（`.venv` 已存在）；改了 `pyproject.toml` 再跑 `uv sync`。
-
-### 第 3 步：启动前端
-
-本仓库只含后端。配套前端在 HelloAgents 版仓库的 `frontend/` 目录下：
-
-```bash
-cd frontend
-npm run dev    # Local: http://localhost:5174/
-```
-
-前端指向 `http://localhost:8000`，接口契约与本仓库完全一致，**无需改动**。
-
-### 第 4 步：使用
-
-浏览器打开 http://localhost:5174 ，输入研究主题，点击 **开始研究**。
-
-## 7. API 说明
-
-- `POST /research` —— 非流式研究，返回 `{report_markdown, todo_items}`
-- `POST /research/stream` —— SSE 流式研究，前端使用
-- `GET /healthz` —— 健康检查
-
-研究笔记保存在 `notes/`（任务笔记 + `final_report`）。
-
-## 8. 测试与静态检查
-
-```bash
-PYTHONPATH=src uv run python tests/test_runtime_agent.py    # 14 项：工具循环 / 流式 / 笔记
-PYTHONPATH=src uv run python tests/test_cache.py            #  8 项
-PYTHONPATH=src uv run python tests/test_rerank.py           #  5 项
-PYTHONPATH=src uv run python tests/test_extract.py          #  5 项
-PYTHONPATH=src uv run python tests/test_pipeline_parallel.py #  6 项：子查询并发 / 顺序 / 失败隔离
-uv run ruff check src/runtime/                             # 框架层：零告警
-```
-
-单测全部离线（`test_runtime_agent.py` 用脚本化的 `BaseChatModel`，不联网、不需要 key）。
-
-> **打包注意**：`pyproject.toml` 里 `[tool.setuptools] packages = ["src"]` 只映射顶层
-> 名字 `src`，因此 `import config` / `import runtime` 需要 `src/` 在 `sys.path` 上。
-> 现有的调用方都已满足：`eval/run_bench.py` 脚本内插入路径、`tests/*` 在 `__main__`
-> 里插入路径。用 `PYTHONPATH=src` 是最省事的写法。
-
-## 9. 已知问题 / 后续可做
-
-- **流式文本含工具协议**：`stream_run` 原样转发模型文本，因此某一轮若发出
-  `[TOOL_CALL:...]`，实时 SSE 里会看到这段协议文本。落盘/最终摘要不受影响
-  （`services/summarizer.get_summary()` 会 `strip_tool_calls`）。这是原版就有的行为，
-  迁移未改；如需抹掉，要在流式层加缓冲过滤。
-- **原生 function calling**：见 §3.1。
-- **`services/` 与 `main.py` 的历史问题**（CORS `*` + credentials、`run_stream`
-  未遵守 `MAX_PARALLEL_TASKS`、`.env` 中若干键从未被读取等）本轮未动，待第二轮。
-
-## 10. 常见问题
-
-- **`LLM调用失败: Request timed out`**：`.env` 设 `LLM_TIMEOUT=300` 后重启。
-- **`Error code: 403` / `AllocationQuota.FreeTierOnly`**：该模型免费额度用完，需在
-  控制台开通付费；同一 key 下不同模型的额度是分开的。
-- **任务报错 `list index out of range`**：原版 HelloAgents 的空 `choices` 块 bug。
-  **本版已从根上消除**（`stream_usage=False`），不再需要 `patches.py`。
-- **研究一直失败**：先 `curl http://localhost:8000/healthz`，再看后端终端日志。
-- **搜索没结果**：大陆网络下 DuckDuckGo/Google 不可达，改用 `SEARCH_API=tavily`。
+仓库保留了 2026 年 9 月的旧测试摘要。39 条查询的历史探针记录了串行 761.193 秒、四线程 301.607 秒；四主题评审记录过 4.20 与 4.45 分，其中优化组有一个主题发生了规划兜底。新版已有单主题在线实测；跨主题延迟、费用及质量仍需配对评测。[原始探针文本](eval/results/probe_20260910_194926.txt) · [历史比较报告](eval/results/comparison.md)

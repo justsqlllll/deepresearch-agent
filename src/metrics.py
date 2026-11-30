@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import time
+from copy import deepcopy
 from threading import Lock
 from typing import Any, Optional
 
@@ -31,13 +32,14 @@ class _TaskTiming:
     __slots__ = (
         "id",
         "title",
-        "queries_expanded",
+        "search_rounds",
         "search_real",
+        "search_failed",
         "search_cache_hits",
-        "results_before_rerank",
+        "search_coalesced",
+        "search_skipped",
         "results_after_rerank",
         "search_seconds",
-        "search_wall_seconds",
         "summarize_seconds",
         "summarize_in_chars",
         "summarize_out_chars",
@@ -46,28 +48,37 @@ class _TaskTiming:
     def __init__(self, task_id: int, title: str) -> None:
         self.id = task_id
         self.title = title
-        self.queries_expanded: list[str] = []
+        self.search_rounds: list[dict[str, Any]] = []
         self.search_real = 0
+        self.search_failed = 0
         self.search_cache_hits = 0
-        self.results_before_rerank = 0
+        self.search_coalesced = 0
+        self.search_skipped = 0
         self.results_after_rerank = 0
         self.search_seconds = 0.0
-        self.search_wall_seconds = 0.0
         self.summarize_seconds = 0.0
         self.summarize_in_chars = 0
         self.summarize_out_chars = 0
 
     def as_dict(self) -> dict[str, Any]:
+        rounds = deepcopy(self.search_rounds)
+        wall = sum(row["search_wall_seconds"] for row in rounds)
+        for row in rounds:
+            row["search_wall_seconds"] = round(row["search_wall_seconds"], 3)
         return {
             "task_id": self.id,
             "title": self.title,
-            "queries_expanded": self.queries_expanded,
+            "queries_expanded": [query for row in rounds for query in row["queries"]],
+            "search_rounds": rounds,
             "search_real": self.search_real,
+            "search_failed": self.search_failed,
             "search_cache_hits": self.search_cache_hits,
-            "results_before_rerank": self.results_before_rerank,
+            "search_coalesced": self.search_coalesced,
+            "search_skipped": self.search_skipped,
+            "results_before_rerank": sum(row["candidates"] for row in rounds),
             "results_after_rerank": self.results_after_rerank,
             "search_seconds": round(self.search_seconds, 3),
-            "search_wall_seconds": round(self.search_wall_seconds, 3),
+            "search_wall_seconds": round(wall, 3),
             "summarize_seconds": round(self.summarize_seconds, 3),
             "summarize_in_chars": self.summarize_in_chars,
             "summarize_out_chars": self.summarize_out_chars,
@@ -78,6 +89,7 @@ class ResearchTelemetry:
     """Collects timing/counter/token metrics for a single research run."""
 
     def __init__(self) -> None:
+        """Initialize the counters for a research run."""
         self._lock = Lock()
         self._tasks: dict[int, _TaskTiming] = {}
         self._topic: Optional[str] = None
@@ -101,6 +113,7 @@ class ResearchTelemetry:
             self._finalized_total = 0.0
 
     def task_started(self, task_id: int, title: str) -> None:
+        """Register an independently scheduled research task."""
         with self._lock:
             self._tasks.setdefault(task_id, _TaskTiming(task_id, title))
 
@@ -115,43 +128,58 @@ class ResearchTelemetry:
     # ------------------------------------------------------------------
     # Recording helpers
     # ------------------------------------------------------------------
-    def record_expansion(self, task_id: int, queries: list[str]) -> None:
-        """Note the expanded query list produced for a task."""
+    def record_search_round(
+        self,
+        task_id: int,
+        *,
+        queries: list[str],
+        candidates: int,
+        kept: int,
+        wall_seconds: float,
+        search_seconds: float,
+        cache_hits: int,
+        failed_calls: int,
+        coalesced: int = 0,
+        skipped: int = 0,
+    ) -> None:
+        """Append a batch and its dispatch totals. Failures are a subset of live attempts."""
         timing = self._task(task_id)
         with self._lock:
-            timing.queries_expanded = list(queries)
+            live_calls = len(queries) - cache_hits - coalesced - skipped
+            timing.search_real += live_calls
+            timing.search_failed += failed_calls
+            timing.search_cache_hits += cache_hits
+            timing.search_coalesced += coalesced
+            timing.search_skipped += skipped
+            timing.search_seconds += search_seconds
+            timing.search_rounds.append(
+                {
+                    "round": len(timing.search_rounds) + 1,
+                    "queries": list(queries),
+                    "candidates": candidates,
+                    "kept": kept,
+                    "real_calls": live_calls,
+                    "failed_calls": failed_calls,
+                    "cache_hits": cache_hits,
+                    "coalesced": coalesced,
+                    "skipped": skipped,
+                    "search_wall_seconds": wall_seconds,
+                }
+            )
+            # Before cross-round selection, only single-batch retention is known.
+            if len(timing.search_rounds) == 1:
+                timing.results_after_rerank = kept
 
-    def record_search(self, task_id: int, *, from_cache: bool, n_results: int, seconds: float) -> None:
-        """Record one search dispatch (real API call or cache hit)."""
+    def record_final_sources(self, task_id: int, count: int) -> None:
+        """Record evidence retained after merging and selecting across all rounds."""
         timing = self._task(task_id)
         with self._lock:
-            timing.search_seconds += seconds
-            if from_cache:
-                timing.search_cache_hits += 1
-            else:
-                timing.search_real += 1
-                timing.results_before_rerank += n_results
-
-    def record_search_wall(self, task_id: int, seconds: float) -> None:
-        """Record the wall-clock of a task's whole search fan-out.
-
-        Unlike ``search_seconds`` (the *sum* of per-query latencies, which does
-        not shrink when queries run concurrently) this is the critical path, so
-        it is the number that actually moves when sub-query parallelism is on.
-        """
-        timing = self._task(task_id)
-        with self._lock:
-            timing.search_wall_seconds = seconds
-
-    def record_rerank(self, task_id: int, *, before: int, after: int) -> None:
-        timing = self._task(task_id)
-        with self._lock:
-            timing.results_before_rerank = before
-            timing.results_after_rerank = after
+            timing.results_after_rerank = count
 
     def record_summarize(
         self, task_id: int, *, in_chars: int, out_chars: int, seconds: float
     ) -> None:
+        """Accumulate task summarization time and prompt/output characters."""
         timing = self._task(task_id)
         with self._lock:
             timing.summarize_seconds += seconds
@@ -159,10 +187,12 @@ class ResearchTelemetry:
             timing.summarize_out_chars += out_chars
 
     def record_planning(self, seconds: float) -> None:
+        """Accumulate the planning stage duration."""
         with self._lock:
             self._planning_seconds += seconds
 
     def record_report(self, *, in_chars: int, out_chars: int, seconds: float) -> None:
+        """Record report generation duration and its estimated text volume."""
         with self._lock:
             self._report_seconds += seconds
             self._report_in_chars += in_chars
@@ -190,7 +220,8 @@ class ResearchTelemetry:
             total_summarize_out = sum(t.summarize_out_chars for t in self._tasks.values())
             total_summarize_seconds = sum(t.summarize_seconds for t in self._tasks.values())
 
-            search_calls = total_search_real + total_cache_hits
+            total_coalesced = sum(t.search_coalesced for t in self._tasks.values())
+            search_calls = total_search_real + total_cache_hits + total_coalesced
             cache_hit_rate = (
                 round(total_cache_hits / search_calls, 4) if search_calls else 0.0
             )
@@ -211,7 +242,10 @@ class ResearchTelemetry:
                 "total_seconds": round(self._finalized_total, 3),
                 "search": {
                     "real_calls": total_search_real,
+                    "failed_calls": sum(t.search_failed for t in self._tasks.values()),
                     "cache_hits": total_cache_hits,
+                    "coalesced": total_coalesced,
+                    "skipped": sum(t.search_skipped for t in self._tasks.values()),
                     "cache_hit_rate": cache_hit_rate,
                     "search_seconds": round(total_search_seconds, 3),
                 },

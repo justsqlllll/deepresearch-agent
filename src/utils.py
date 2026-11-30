@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Union
+import re
+from typing import Any, Dict, List
 
 CHARS_PER_TOKEN = 4
 
@@ -12,18 +13,12 @@ logger = logging.getLogger(__name__)
 
 def get_config_value(value: Any) -> str:
     """Return configuration value as plain string."""
-
     return value if isinstance(value, str) else value.value
 
 
 def strip_thinking_tokens(text: str) -> str:
     """Remove ``<think>`` sections from model responses."""
-
-    while "<think>" in text and "</think>" in text:
-        start = text.find("<think>")
-        end = text.find("</think>") + len("</think>")
-        text = text[:start] + text[end:]
-    return text
+    return re.sub(r"<think>.*?(?:</think>|$)", "", text, flags=re.DOTALL)
 
 
 def deduplicate_and_format_sources(
@@ -33,7 +28,6 @@ def deduplicate_and_format_sources(
     fetch_full_page: bool = False,
 ) -> str:
     """Format and deduplicate search results for downstream prompting."""
-
     if isinstance(search_response, dict):
         sources_list = search_response.get("results", [])
     else:
@@ -72,7 +66,6 @@ def deduplicate_and_format_sources(
 
 def format_sources(search_results: Dict[str, Any] | None) -> str:
     """Return bullet list summarising search sources."""
-
     if not search_results:
         return ""
 

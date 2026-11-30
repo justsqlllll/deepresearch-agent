@@ -52,6 +52,22 @@ def test_top_k_zero_keeps_all():
     assert len(rerank_results(results, "q", "i", top_k=0)) == 5
 
 
+def test_unsegmented_chinese_query_matches_long_chinese_title():
+    rows = [_src("https://x.io", "红烧茄子"), _src("https://y.io", "数据中心的液冷技术发展现状")]
+    assert rerank_results(rows, "液冷技术有哪些瓶颈", "", top_k=1) == [rows[1]]
+
+
+def test_url_normalization_preserves_distinct_parameters_and_best_variant():
+    rows = [
+        _src("https://EXAMPLE.org:443/doc?v=1&utm_campaign=a#chapter", "short", "short"),
+        _src("https://example.org/doc?v=1", "full", "more evidence"),
+        _src("https://example.org/doc?v=2", "another edition", "v2"),
+        _src("javascript:foo", "invalid scheme"),
+        _src("https://example.org:bad", "invalid port"),
+    ]
+    assert rerank_results(rows, "doc", "", top_k=0) == [rows[1], rows[2]]
+
+
 if __name__ == "__main__":
     sys.path.insert(0, __file__.rsplit("/", 2)[0] + "/src")
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

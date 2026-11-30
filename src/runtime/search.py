@@ -16,12 +16,11 @@ so removes the ``google-search-results`` dependency.
     {"results": [{"title", "url", "content", "raw_content"?}],
      "backend": str, "answer": str | None, "notices": [str]}
 
-or a plain human-readable string notice (empty query, missing API key, backend
-unavailable/failed) instead of raising.
+or a plain human-readable string in text mode. Structured callers receive a
+sanitized exception on backend failure so they can distinguish an empty search.
 
 Credentials are read from ``TAVILY_API_KEY``, ``PERPLEXITY_API_KEY`` and
-``SEARXNG_URL``. Instances are stateless between calls and safe to share across
-threads (the process-wide instance lives in ``services.search``).
+``SEARXNG_URL``. The dispatch service keeps provider sessions local to each worker.
 """
 
 from __future__ import annotations
@@ -31,11 +30,6 @@ import os
 from typing import Any, Dict, Iterable, List
 
 import requests
-
-try:  # 可选依赖：缺失时降级为原始 HTML
-    from markdownify import markdownify
-except Exception:  # pragma: no cover - optional dependency
-    markdownify = None  # type: ignore
 
 try:
     from ddgs import DDGS  # type: ignore
@@ -67,22 +61,6 @@ def _limit_text(text: str, token_limit: int) -> str:
     if len(text) <= char_limit:
         return text
     return text[:char_limit] + "... [truncated]"
-
-
-def _fetch_raw_content(url: str) -> str | None:
-    try:
-        response = requests.get(url, timeout=10)
-        response.raise_for_status()
-    except Exception as exc:  # pragma: no cover - network environment is flaky
-        logger.debug("Failed to fetch raw content for %s: %s", url, exc)
-        return None
-
-    if markdownify is not None:
-        try:
-            return markdownify(response.text)  # type: ignore[arg-type]
-        except Exception as exc:  # pragma: no cover - optional dependency failure
-            logger.debug("markdownify failed for %s: %s", url, exc)
-    return response.text
 
 
 def _normalized_result(
@@ -169,10 +147,13 @@ class SearchTool:
                 max_tokens=max_tokens,
                 loop_count=loop_count,
             )
-        except RuntimeError as exc:
-            # Backend/key unavailable: degrade to a string notice, never raise.
-            logger.warning("Search backend %s unavailable: %s", backend, exc)
-            return str(exc)
+        except Exception as exc:
+            # Provider errors can carry request URLs, headers or credential details.
+            message = f"{backend} 检索失败（{type(exc).__name__}），请检查搜索源配置或稍后重试"
+            logger.warning("Search failed: backend=%s error=%s", backend, type(exc).__name__)
+            if mode == "text":
+                return message
+            raise RuntimeError(message) from None
 
         if mode in {"structured", "json", "dict"}:
             return payload
@@ -189,11 +170,11 @@ class SearchTool:
                 self.available_backends.append("tavily")
                 logger.info("Tavily search backend initialised")
             except Exception as exc:  # pragma: no cover - third-party init failure
-                logger.warning("Tavily initialisation failed: %s", exc)
+                logger.warning("Tavily initialisation failed (%s)", type(exc).__name__)
         elif self.tavily_key:
             logger.warning("tavily-python is not installed, Tavily search unavailable")
         else:
-            logger.warning("TAVILY_API_KEY is not set")
+            logger.debug("Tavily credentials are not configured")
 
         if self.backend not in SUPPORTED_BACKENDS:
             logger.warning("Unsupported search backend, falling back to hybrid mode")
@@ -209,7 +190,7 @@ class SearchTool:
                     ", ".join(self.available_backends),
                 )
             else:
-                logger.warning(
+                logger.debug(
                     "No Tavily source available, hybrid mode will fall back to "
                     "generic search backends"
                 )
@@ -287,8 +268,8 @@ class SearchTool:
 
         results = []
         for item in response.get("results", [])[:max_results]:
-            raw = item.get("raw_content") if fetch_full_page else item.get("content")
-            if raw and fetch_full_page:
+            raw = item.get("raw_content") if fetch_full_page else None
+            if raw:
                 raw = _limit_text(raw, max_tokens)
             results.append(
                 _normalized_result(
@@ -331,21 +312,15 @@ class SearchTool:
             content = entry.get("body") or entry.get("content") or ""
 
             if not url or not title:
-                notices.append(f"忽略不完整的 DuckDuckGo 结果: {entry}")
+                notices.append("忽略一条缺少标题或链接的 DuckDuckGo 结果")
                 continue
-
-            raw_content = content
-            if fetch_full_page and url:
-                fetched = _fetch_raw_content(url)
-                if fetched:
-                    raw_content = _limit_text(fetched, max_tokens)
 
             results.append(
                 _normalized_result(
                     title=title,
                     url=url,
                     content=content,
-                    raw_content=raw_content,
+                    raw_content=None,
                 )
             )
 
@@ -386,17 +361,12 @@ class SearchTool:
             if not url or not title:
                 continue
             content = entry.get("content") or entry.get("snippet") or ""
-            raw_content = content
-            if fetch_full_page and url:
-                fetched = _fetch_raw_content(url)
-                if fetched:
-                    raw_content = _limit_text(fetched, max_tokens)
             results.append(
                 _normalized_result(
                     title=title,
                     url=url,
                     content=content,
-                    raw_content=raw_content,
+                    raw_content=None,
                 )
             )
 
@@ -419,43 +389,32 @@ class SearchTool:
             "content-type": "application/json",
             "Authorization": f"Bearer {self.perplexity_key}",
         }
-        payload = {
-            "model": "sonar-pro",
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "Search the web and provide factual information with sources.",
-                },
-                {"role": "user", "content": query},
-            ],
-        }
-
         response = requests.post(
-            "https://api.perplexity.ai/chat/completions",
+            "https://api.perplexity.ai/search",
             headers=headers,
-            json=payload,
+            json={"query": query, "max_results": min(max_results, 20)},
             timeout=30,
         )
         response.raise_for_status()
         data = response.json()
 
-        content = data["choices"][0]["message"]["content"]
-        citations = data.get("citations", []) or ["https://perplexity.ai"]
-
         results = []
-        for idx, url in enumerate(citations[:max_results], start=1):
-            snippet = content if idx == 1 else "See main Perplexity response above."
-            raw = _limit_text(content, max_tokens) if fetch_full_page and idx == 1 else None
+        for item in data["results"]:
+            if not isinstance(item, dict) or not item.get("url") or not item.get("snippet"):
+                continue
             results.append(
                 _normalized_result(
-                    title=f"Perplexity Source {loop_count + 1}-{idx}",
-                    url=url,
-                    content=snippet,
-                    raw_content=raw,
+                    title=item.get("title") or item["url"],
+                    url=item["url"],
+                    content=_limit_text(str(item["snippet"]), max_tokens),
+                    raw_content=None,
                 )
             )
+            if len(results) >= max_results:
+                break
 
-        return _structured_payload(results, backend="perplexity", answer=content)
+        notices = [] if results else ["Perplexity 未返回可对应到来源的检索摘录"]
+        return _structured_payload(results, backend="perplexity", notices=notices)
 
     def _search_advanced(
         self,
@@ -483,7 +442,7 @@ class SearchTool:
                     return tavily_payload
                 notices.append("⚠️ Tavily 未返回有效结果，尝试其他搜索源")
             except Exception as exc:  # pragma: no cover - third-party failure
-                notices.append(f"⚠️ Tavily 搜索失败：{exc}")
+                notices.append(f"Tavily 检索失败（{type(exc).__name__}），已尝试备用源")
 
         try:
             ddg_payload = self._search_duckduckgo(
@@ -495,8 +454,8 @@ class SearchTool:
             aggregated.extend(ddg_payload["results"])
             notices.extend(ddg_payload.get("notices", []))
             backend_used = ddg_payload.get("backend", backend_used)
-        except Exception as exc:  # pragma: no cover - generic fallback
-            notices.append(f"⚠️ DuckDuckGo 搜索失败：{exc}")
+        except Exception as exc:
+            raise RuntimeError("备用搜索源不可用") from exc
 
         return _structured_payload(
             aggregated,

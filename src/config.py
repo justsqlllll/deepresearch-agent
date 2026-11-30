@@ -1,15 +1,19 @@
+"""Runtime configuration shared by the HTTP service and benchmark CLI."""
+
 import os
 from enum import Enum
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any, Literal, Optional
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-# 加载 backend 目录下的 .env 文件（若存在），使文档中的"编辑 .env 即可配置"生效
-load_dotenv()
+ResearchMode = Literal["standard", "brief"]
 
 
 class SearchAPI(Enum):
+    """Supported search backends."""
+
     PERPLEXITY = "perplexity"
     TAVILY = "tavily"
     DUCKDUCKGO = "duckduckgo"
@@ -20,10 +24,24 @@ class SearchAPI(Enum):
 class Configuration(BaseModel):
     """Configuration options for the deep research assistant."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    research_mode: ResearchMode = "standard"
+
+    cors_origins: str = "http://localhost:5173,http://localhost:5174,http://localhost:3000"
+    max_concurrent_runs: int = Field(default=4, ge=1, le=64)
+    research_timeout_seconds: float = Field(default=600, gt=0, le=7200)
+    host: str = "127.0.0.1"
+    port: int = Field(default=8000, ge=1, le=65535)
+    log_level: str = "info"
+
+    adaptive_research: bool = False
+    llm_stream_usage: bool = False
     max_web_research_loops: int = Field(
         default=3,
         title="Research Depth",
-        description="Number of research iterations to perform",
+        ge=1, le=3,
+        description="Maximum retrieval rounds per task when adaptive research is enabled",
     )
     local_llm: str = Field(
         default="llama3.2",
@@ -73,7 +91,7 @@ class Configuration(BaseModel):
     use_tool_calling: bool = Field(
         default=False,
         title="Use Tool Calling",
-        description="Use tool calling instead of JSON mode for structured output",
+        description="Legacy setting; agents use the bounded text-tool protocol",
     )
     llm_api_key: Optional[str] = Field(
         default=None,
@@ -96,11 +114,12 @@ class Configuration(BaseModel):
     parallel_tasks: bool = Field(
         default=True,
         title="Parallel Task Execution",
-        description="Execute independent research tasks concurrently in the non-streaming path",
+        description="Execute independent research tasks concurrently",
     )
     max_parallel_tasks: int = Field(
         default=4,
         title="Max Parallel Tasks",
+        ge=1, le=32,
         description="Upper bound on the number of concurrently executed research tasks",
     )
     query_expansion: bool = Field(
@@ -119,11 +138,13 @@ class Configuration(BaseModel):
     expansion_queries: int = Field(
         default=3,
         title="Expansion Query Count",
+        ge=1, le=10,
         description="Total number of queries (including the original) to issue per task",
     )
     rerank_top_k: int = Field(
         default=6,
         title="Rerank Top-K",
+        ge=0,
         description="Number of top results kept after relevance reranking (0 disables reranking)",
     )
     rerank_mode: str = Field(
@@ -144,12 +165,15 @@ class Configuration(BaseModel):
     cache_ttl_hours: int = Field(
         default=48,
         title="Cache TTL Hours",
+        ge=0,
         description="Search cache entries expire after this many hours",
     )
 
     @classmethod
     def from_env(cls, overrides: Optional[dict[str, Any]] = None) -> "Configuration":
         """Create a configuration object using environment variables and overrides."""
+        if os.getenv("PYTHON_DOTENV_DISABLED", "").lower() not in {"1", "true", "yes"}:
+            load_dotenv(Path.cwd() / ".env", override=False)
         raw_values: dict[str, Any] = {}
 
         # Load values from environment variables based on field names
@@ -157,38 +181,6 @@ class Configuration(BaseModel):
             env_key = field_name.upper()
             if env_key in os.environ:
                 raw_values[field_name] = os.environ[env_key]
-
-        # Additional mappings for explicit env names
-        env_aliases = {
-            "local_llm": os.getenv("LOCAL_LLM"),
-            "llm_provider": os.getenv("LLM_PROVIDER"),
-            "llm_api_key": os.getenv("LLM_API_KEY"),
-            "llm_model_id": os.getenv("LLM_MODEL_ID"),
-            "llm_base_url": os.getenv("LLM_BASE_URL"),
-            "lmstudio_base_url": os.getenv("LMSTUDIO_BASE_URL"),
-            "ollama_base_url": os.getenv("OLLAMA_BASE_URL"),
-            "max_web_research_loops": os.getenv("MAX_WEB_RESEARCH_LOOPS"),
-            "fetch_full_page": os.getenv("FETCH_FULL_PAGE"),
-            "strip_thinking_tokens": os.getenv("STRIP_THINKING_TOKENS"),
-            "use_tool_calling": os.getenv("USE_TOOL_CALLING"),
-            "search_api": os.getenv("SEARCH_API"),
-            "enable_notes": os.getenv("ENABLE_NOTES"),
-            "notes_workspace": os.getenv("NOTES_WORKSPACE"),
-            "parallel_tasks": os.getenv("PARALLEL_TASKS"),
-            "max_parallel_tasks": os.getenv("MAX_PARALLEL_TASKS"),
-            "query_expansion": os.getenv("QUERY_EXPANSION"),
-            "parallel_subqueries": os.getenv("PARALLEL_SUBQUERIES"),
-            "expansion_queries": os.getenv("EXPANSION_QUERIES"),
-            "rerank_top_k": os.getenv("RERANK_TOP_K"),
-            "rerank_mode": os.getenv("RERANK_MODE"),
-            "semantic_cache": os.getenv("SEMANTIC_CACHE"),
-            "cache_path": os.getenv("CACHE_PATH"),
-            "cache_ttl_hours": os.getenv("CACHE_TTL_HOURS"),
-        }
-
-        for key, value in env_aliases.items():
-            if value is not None:
-                raw_values.setdefault(key, value)
 
         if overrides:
             for key, value in overrides.items():
@@ -207,4 +199,3 @@ class Configuration(BaseModel):
     def resolved_model(self) -> Optional[str]:
         """Best-effort resolution of the model identifier to use."""
         return self.llm_model_id or self.local_llm
-

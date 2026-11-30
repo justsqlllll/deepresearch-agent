@@ -158,6 +158,9 @@ class ResearchAgent:
         executed: list[str] = []
         for call in calls:
             parameters = parse_tool_arguments(call.arguments)
+            if not parameters and call.arguments.strip() not in {"", "{}"}:
+                executed.append("❌ 工具参数无效，请提供完整的 JSON 对象")
+                continue
             executed.append(self._execute_tool_call(call.name, call.arguments, parameters))
 
         if not executed:

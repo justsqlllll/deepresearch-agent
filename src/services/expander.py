@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import TYPE_CHECKING
 
-from runtime.llm import ResearchLLM
-
-from config import Configuration
+from services.cache import normalize_query
 from services.text_processing import extract_string_list
+
+if TYPE_CHECKING:
+    from config import Configuration
+    from runtime.llm import ResearchLLM
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +48,7 @@ class QueryExpander:
     """Expands a task query into additional sub-queries using the shared LLM."""
 
     def __init__(self, llm: ResearchLLM, config: Configuration) -> None:
+        """Use the run's language model and query budget."""
         self._llm = llm
         self._config = config
 
@@ -65,15 +68,21 @@ class QueryExpander:
         try:
             raw = self._llm.invoke(messages, temperature=0.0)
         except Exception as exc:  # expander must never break the task
-            logger.warning("Query expansion failed, falling back to original: %s", exc)
+            logger.warning("Query expansion failed (%s), using original", type(exc).__name__)
             return [query], time.monotonic() - started
 
         elapsed = time.monotonic() - started
         candidates = extract_string_list(raw or "")
-        queries = [query] + [c for c in candidates if c and c != query]
+        queries = [query]
+        seen = {normalize_query(query)}
+        for candidate in candidates:
+            key = normalize_query(candidate)
+            if key and key not in seen:
+                seen.add(key)
+                queries.append(candidate)
+                if len(queries) >= count:
+                    break
 
-        logger.info(
-            "Query expansion: %d query(s) -> %s", len(queries), queries
-        )
+        logger.info("Query expansion produced %d distinct queries", len(queries))
 
-        return (queries or [query])[:count], elapsed
+        return queries, elapsed

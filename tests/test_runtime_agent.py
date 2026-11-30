@@ -226,6 +226,14 @@ def test_non_json_tool_arguments_fall_back_to_kv():
     assert tool.seen == [{"value": "plain"}]
 
 
+def test_incomplete_tool_call_never_executes():
+    tool = EchoTool()
+    llm = _llm('[TOOL_CALL:echo:{"value":"partial"}')
+    agent = ResearchAgent(name="t", system_prompt="s", llm=llm, tools=_registry_with(tool))
+    agent.run("go")
+    assert not tool.seen
+
+
 def test_failing_tool_is_reported_not_raised():
     class BoomTool(AgentTool):
         name = "boom"
@@ -305,6 +313,14 @@ def test_note_index_reload_sees_previous_notes():
             {"action": "create", "title": "t", "content": "c"}
         )
         assert NoteTool(workspace=workspace).run({"action": "list"}).startswith("共 1 条")
+
+
+def test_note_id_requires_a_portable_note_name():
+    with tempfile.TemporaryDirectory() as workspace:
+        notes = NoteTool(workspace=workspace)
+        for action in ("read", "update", "delete"):
+            result = notes.run({"action": action, "note_id": "invalid note name"})
+            assert result.startswith("❌")
 
 
 if __name__ == "__main__":

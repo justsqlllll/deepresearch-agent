@@ -27,6 +27,7 @@ import re
 import threading
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from runtime.tools import AgentTool
@@ -36,6 +37,24 @@ logger = logging.getLogger(__name__)
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 
 NOTE_TYPES = ("task_state", "conclusion", "blocker", "action", "reference", "general")
+
+
+def valid_note_id(value: Any) -> bool:
+    """Accept a single portable filename in the note namespace."""
+    return isinstance(value, str) and re.fullmatch(r"note_[A-Za-z0-9_-]{1,100}", value) is not None
+
+
+def _atomic_text(path: Path, content: str) -> None:
+    """Publish complete UTF-8 files to concurrent readers."""
+    pending = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as temp:
+            pending = Path(temp.name)
+            temp.write(content)
+        pending.replace(path)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
 
 
 class NoteTool(AgentTool):
@@ -86,9 +105,9 @@ class NoteTool(AgentTool):
                 return self._list_notes(note_type=parameters.get("note_type"))
             if action == "delete":
                 return self._delete_note(parameters.get("note_id"))
-        except OSError as exc:
+        except (OSError, ValueError):
             logger.exception("Note action %s failed", action)
-            return f"❌ 笔记操作失败: {exc}"
+            return "❌ 笔记操作失败，请检查笔记编号和存储目录"
 
         return f"❌ 不支持的操作: {action or '(空)'}"
 
@@ -182,6 +201,8 @@ class NoteTool(AgentTool):
             except (OSError, ValueError) as exc:
                 return f"❌ 笔记解析失败: {exc}"
 
+            if note.get("id") != note_id:
+                return "❌ 笔记编号与文件不匹配"
             if title:
                 note["title"] = str(title)
             if content:
@@ -240,7 +261,12 @@ class NoteTool(AgentTool):
     # Storage helpers
     # ------------------------------------------------------------------
     def _note_path(self, note_id: str) -> Path:
-        return self.workspace / f"{note_id}.md"
+        if not valid_note_id(note_id):
+            raise ValueError("Invalid note ID")
+        path = self.workspace / f"{note_id}.md"
+        if path.is_symlink() or path.resolve().parent != self.workspace.resolve():
+            raise ValueError("Note must belong to the active workspace")
+        return path
 
     def _generate_note_id(self) -> str:
         """``note_<timestamp>_<seq>``, bumping ``seq`` until the path is free."""
@@ -255,8 +281,8 @@ class NoteTool(AgentTool):
     def _render_note(self, note: dict[str, Any]) -> str:
         frontmatter = ["---"]
         frontmatter.append(f"id: {note['id']}")
-        frontmatter.append(f"title: {note['title']}")
-        frontmatter.append(f"type: {note['type']}")
+        frontmatter.append(f"title: {' '.join(note['title'].splitlines())}")
+        frontmatter.append(f"type: {' '.join(note['type'].splitlines())}")
         if note.get("tags"):
             frontmatter.append(f"tags: {json.dumps(note['tags'])}")
         frontmatter.append(f"created_at: {note['created_at']}")
@@ -293,7 +319,7 @@ class NoteTool(AgentTool):
 
     def _write_note(self, note: dict[str, Any]) -> None:
         self.workspace.mkdir(parents=True, exist_ok=True)
-        self._note_path(note["id"]).write_text(self._render_note(note), encoding="utf-8")
+        _atomic_text(self._note_path(note["id"]), self._render_note(note))
 
     def _load_index(self) -> dict[str, Any]:
         if not self.index_file.exists():
@@ -313,9 +339,7 @@ class NoteTool(AgentTool):
         self._index.setdefault("metadata", {})
         self._index["metadata"]["total_notes"] = len(self._index["notes"])
         self._index["metadata"].setdefault("created_at", datetime.now().isoformat())
-        self.index_file.write_text(
-            json.dumps(self._index, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        _atomic_text(self.index_file, json.dumps(self._index, ensure_ascii=False, indent=2))
 
 
 __all__ = ["NoteTool", "NOTE_TYPES"]

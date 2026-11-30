@@ -1,279 +1,343 @@
-"""Compare two benchmark phases and emit a Markdown report.
-
-Aggregates the LLM-as-Judge dimension scores plus latency / search / token
-counters, computes relative deltas, and appends a copy-pasteable "resume
-bullet" summary so the before/after improvements are directly quotable.
-
-Usage:
-    uv run python -m eval.compare \
-        --before eval/results/before_20260907_*.json \
-        --after eval/results/after_20260907_*.json \
-        --after-warm eval/results/after_warm_*.json \
-        --out eval/results/comparison_20260907.md
-"""
+"""Compare paired benchmark records and report exclusions alongside the metrics."""
 
 from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import statistics
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
 
-# judge.py pulls in runtime.llm (LangChain) for its LLM client; put src/ on the
-# path first so `uv run python -m eval.compare` works without PYTHONPATH=src.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from eval.judge import DIMENSIONS  # noqa: E402
+from eval.judge import DIMENSIONS, valid_scores  # noqa: E402
 
 
-def _load_json(path: str) -> Dict[str, Any]:
-    matches = sorted(glob.glob(path))
-    if not matches:
-        raise SystemExit(f"No files matched: {path}")
-    return json.loads(Path(matches[-1]).read_text(encoding="utf-8"))
+def _load(pattern: str) -> tuple[dict, str]:
+    paths = glob.glob(pattern)
+    if len(paths) != 1:
+        raise ValueError(f"expected one result for {pattern!r}, matched {len(paths)}")
+    data = Path(paths[0]).read_bytes()
+    return json.loads(data), hashlib.sha256(data).hexdigest()
 
 
-def _mean(values: List[float]) -> float:
-    return statistics.mean(values) if values else 0.0
+def _index(doc: dict) -> dict:
+    rows = {t["topic_id"]: t for t in doc["topics"]}
+    if len(rows) != len(doc["topics"]):
+        raise ValueError("duplicate topic IDs")
+    return rows
 
 
-def _fmt(value: float, nd: int = 2) -> str:
-    return f"{value:.{nd}f}"
+def _status(row: dict) -> str:
+    if not row:
+        return "未运行"
+    if row.get("research_status"):
+        return row["research_status"]
+    # Read historical JSON for operational metrics only. Its rubric lacked excerpts.
+    if (
+        row.get("failed")
+        or not row.get("report")
+        or row["report"].startswith("报告生成失败")
+    ):
+        return "failed"
+    tasks = row.get("todo_items") or []
+    if not tasks or any(t.get("status") != "completed" for t in tasks):
+        return "partial"
+    return "legacy"
 
 
-def _pct(before: float, after: float) -> str:
-    if before == 0:
-        return "n/a"
-    delta = 100.0 * (after - before) / before
-    return f"{delta:+.1f}%"
-
-
-def aggregate(doc: Dict[str, Any]) -> Dict[str, Any]:
-    topics = doc.get("topics", [])
-    e2e = [t.get("e2e_seconds", 0) for t in topics]
-    metrics_list = [t.get("metrics") or {} for t in topics]
-
-    search_real = sum(m.get("search", {}).get("real_calls", 0) for m in metrics_list)
-    cache_hits = sum(m.get("search", {}).get("cache_hits", 0) for m in metrics_list)
-    input_tokens = sum(m.get("llm_estimated", {}).get("input_tokens", 0) for m in metrics_list)
-    output_tokens = sum(m.get("llm_estimated", {}).get("output_tokens", 0) for m in metrics_list)
-
-    expanded_queries = sum(
-        len(task.get("queries_expanded", [])) if task.get("queries_expanded") else 0
-        for m in metrics_list
-        for task in m.get("tasks", [])
-    )
-    def _sum_task_metric(key: str) -> float:
-        return sum(
-            t.get(key) or 0 for m in metrics_list for t in m.get("tasks", [])
+def _paired_docs(before: dict, after: dict) -> tuple[list, list]:
+    for field in (
+        "schema_version",
+        "research_model",
+        "llm_provider",
+        "research_endpoint_id",
+        "search_backend",
+        "code_sha256",
+    ):
+        if before.get(field) != after.get(field):
+            raise ValueError(f"benchmark metadata differs: {field}")
+    b, a = _index(before), _index(after)
+    ids = list(
+        dict.fromkeys(
+            [
+                *before.get("requested_topics", []),
+                *after.get("requested_topics", []),
+                *b,
+                *a,
+            ]
         )
+    )
+    rows = [(key, b.get(key, {}), a.get(key, {})) for key in ids]
+    for key, left, right in rows:
+        if left and right and left.get("topic") != right.get("topic"):
+            raise ValueError(f"topic text changed for {key}")
+    complete = [
+        (left, right)
+        for _, left, right in rows
+        if _status(left) in {"ok", "legacy"} and _status(right) in {"ok", "legacy"}
+    ]
+    return rows, complete
 
-    merged_total = _sum_task_metric("results_before_rerank")
-    kept_total = _sum_task_metric("results_after_rerank")
 
-    # judge scores
-    dim_scores: Dict[str, List[float]] = {dim: [] for dim in DIMENSIONS}
-    for t in topics:
-        judge_scores = (t.get("judge") or {}).get("scores") or {}
-        if isinstance(judge_scores, dict):
-            for dim in DIMENSIONS:
-                score = judge_scores.get(dim)
-                if isinstance(score, (int, float)):
-                    dim_scores[dim].append(float(score))
+def _scores(row: dict) -> dict:
+    return (row.get("judge") or {}).get("scores") or {}
 
-    dim_means = {dim: _mean(dim_scores[dim]) for dim in DIMENSIONS}
-    overall = _mean([v for v in dim_means.values() if v > 0]) if any(dim_means.values()) else 0.0
 
-    return {
-        "topics": len(topics),
-        "e2e_seconds_mean": _mean(e2e),
-        "e2e_seconds_min": min(e2e) if e2e else 0.0,
-        "search_real": search_real,
-        "cache_hits": cache_hits,
-        "cache_hit_rate": (cache_hits / (search_real + cache_hits)) if (search_real + cache_hits) else 0.0,
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "expanded_queries": expanded_queries,
-        "merged_total": merged_total,
-        "kept_total": kept_total,
-        "dim_means": dim_means,
-        "overall": overall,
+def _success_count(doc: dict) -> str:
+    records = doc["topics"]
+    requested = len(doc.get("requested_topics", records))
+    completed = sum(_status(row) in {"ok", "legacy"} for row in records)
+    return f"{completed}/{requested}"
+
+
+def _metrics(rows: list[dict]) -> dict:
+    if not rows:
+        return {}
+    # Omit unavailable metrics; an absent counter isn't a measured zero.
+    found = {}
+    if all(isinstance(t.get("e2e_seconds"), (float, int)) for t in rows):
+        found["平均端到端耗时（秒）"] = statistics.mean(t["e2e_seconds"] for t in rows)
+    for label, section, key in (
+        ("检索派发次数（未命中缓存）", "search", "real_calls"),
+        ("检索派发失败次数", "search", "failed_calls"),
+        ("缓存命中次数", "search", "cache_hits"),
+        ("总结与报告输入 token 估计", "llm_estimated", "input_tokens"),
+        ("总结与报告输出 token 估计", "llm_estimated", "output_tokens"),
+    ):
+        values = [(t.get("metrics") or {}).get(section, {}).get(key) for t in rows]
+        if all(isinstance(v, (float, int)) for v in values):
+            found[label] = sum(values)
+    if all((t.get("metrics") or {}).get("tasks") for t in rows):
+        tasks = [task for t in rows for task in t["metrics"]["tasks"]]
+        found["任务数"] = len(tasks)
+        if all("queries_expanded" in task for task in tasks):
+            found["实际查询总数"] = sum(len(task["queries_expanded"]) for task in tasks)
+        for label, key in (
+            ("重排前候选条数", "results_before_rerank"),
+            ("最终保留条数", "results_after_rerank"),
+        ):
+            if all(key in task for task in tasks):
+                found[label] = sum(task[key] for task in tasks)
+    return found
+
+
+def _usage_summary(rows: list[dict]) -> tuple[str, dict | None]:
+    usage = [(row.get("metrics") or {}).get("llm_usage") for row in rows]
+    if not usage or not all(
+        isinstance(item, dict)
+        and all(type(item.get(k)) is int for k in ("covered_calls", "started_calls"))
+        and 0 <= item["covered_calls"] <= item["started_calls"]
+        for item in usage
+    ):
+        return "缺失", None
+    covered = sum(item["covered_calls"] for item in usage)
+    started = sum(item["started_calls"] for item in usage)
+    coverage = f"{covered}/{started}"
+    if not all(
+        item.get("complete") is True
+        and item.get("failed_calls") == 0
+        and item["started_calls"]
+        == item.get("completed_calls")
+        == item["covered_calls"]
+        > 0
+        and all(
+            type(item.get(k)) is int and item[k] >= 0
+            for k in ("input_tokens", "output_tokens")
+        )
+        for item in usage
+    ):
+        return coverage, None
+    return coverage, {
+        key: sum(item[key] for item in usage)
+        for key in ("input_tokens", "output_tokens")
     }
 
 
-def _table(before: Dict[str, Any], after: Dict[str, Any]) -> str:
-    rows = [
-        ("平均端到端耗时 (s)", before["e2e_seconds_mean"], after["e2e_seconds_mean"], "↓"),
-        ("最短端到端耗时 (s)", before["e2e_seconds_min"], after["e2e_seconds_min"], "↓"),
-        ("真实搜索调用 (Tavily)", before["search_real"], after["search_real"], "↓"),
-        ("缓存命中次数", before["cache_hits"], after["cache_hits"], "↑"),
-        ("估计输入 token (合计)", before["input_tokens"], after["input_tokens"], "↓"),
-        ("估计输出 token (合计)", before["output_tokens"], after["output_tokens"], "~"),
-        ("重排前候选结果 (合计)", before["merged_total"], after["merged_total"], ">"),
-        ("重排后保留结果 (合计)", before["kept_total"], after["kept_total"], ">"),
+def _metric_table(pairs: list) -> list[str]:
+    left_rows = [left for left, _ in pairs]
+    right_rows = [right for _, right in pairs]
+    left = _metrics(left_rows)
+    right = _metrics(right_rows)
+    lines = ["| 指标 | 左侧 | 右侧 |", "| --- | ---: | ---: |"]
+    lines += [
+        f"| {label} | {value:.2f} | {right[label]:.2f} |"
+        for label, value in left.items()
+        if label in right
     ]
+    left_coverage, left_tokens = _usage_summary(left_rows)
+    right_coverage, right_tokens = _usage_summary(right_rows)
+    lines.append(
+        f"| 研究模型用量覆盖（有用量调用 / 总调用） | {left_coverage} | {right_coverage} |"
+    )
+    for label, key in (("输入", "input_tokens"), ("输出", "output_tokens")):
+        values = "| 缺失 | 缺失 |"
+        if left_tokens is not None and right_tokens is not None:
+            values = f"| {left_tokens[key]} | {right_tokens[key]} |"
+        lines.append(f"| 研究模型实际{label} token {values}")
+    return lines
 
+
+def compare(before: dict, after: dict) -> str:
+    """Build metrics on matching successful topic IDs and valid five-score pairs."""
+    if before.get("phase") != "before" or after.get("phase") not in {
+        "after",
+        "after_nocache",
+    }:
+        raise ValueError("expected before and after/after_nocache phases")
+    rows, pairs = _paired_docs(before, after)
+    if after.get("plan_mode") == "fixed_tasks":
+        for left, right in pairs:
+            fields = ("id", "title", "intent", "query")
+            if [[task[k] for k in fields] for task in left["todo_items"]] != [
+                [task[k] for k in fields] for task in right["todo_items"]
+            ]:
+                raise ValueError("fixed task plans differ between the paired topics")
+    common_settings = (
+        "adaptive_research",
+        "max_web_research_loops",
+        "max_parallel_tasks",
+        "max_parallel_searches",
+        "enable_notes",
+        "fetch_full_page",
+        "strip_thinking_tokens",
+        "cache_ttl_hours",
+    )
+    if any(
+        before.get("settings", {}).get(k) != after.get("settings", {}).get(k)
+        for k in common_settings
+    ):
+        raise ValueError("shared benchmark settings differ")
+    judge_ok = all(
+        before.get(k) and before[k] == after.get(k)
+        for k in ("judge_model", "judge_endpoint_id", "rubric_version")
+    )
+    scored = [
+        (left, right)
+        for left, right in pairs
+        if judge_ok and valid_scores(_scores(left)) and valid_scores(_scores(right))
+    ]
     lines = [
-        "| 指标 | before | after | 变化 |",
+        "# 研究 Agent 配对基准",
+        "",
+        f"左侧为 `{before['phase']}`，右侧为 `{after['phase']}`。计划方式分别为 "
+        f"`{before.get('plan_mode', '历史未记录')}` 与 `{after.get('plan_mode', '历史未记录')}`。",
+        f"研究模型为 `{before.get('research_model')}`，搜索后端为 `{before.get('search_backend') or '历史未记录'}`。",
+        "",
+        "## 运行结果",
+        "",
+        f"两阶段共涉及 {len(rows)} 个主题，其中 {len(pairs)} 对有效研究结果进入运行指标，{len(scored)} 对进入评分。",
+        f"按各自请求的主题统计，完整完成数分别为 {_success_count(before)} 与 {_success_count(after)}。",
+        "",
+        "| 主题 ID | 左侧运行 | 右侧运行 | 五维评分入表 |",
         "| --- | --- | --- | --- |",
     ]
-    for label, b, a, arrow in rows:
-        pct = _pct(float(b), float(a))
-        lines.append(f"| {label} | {b:.1f} | {a:.1f} | {pct} ({arrow}) |")
-
-    lines.append("")
-    lines.append("**LLM-as-Judge 五维评分（1-5）**")
-    lines.append("| 维度 | before | after | 变化 |")
-    lines.append("| --- | --- | --- | --- |")
-    for dim, label in DIMENSIONS.items():
-        b = before["dim_means"].get(dim, 0.0)
-        a = after["dim_means"].get(dim, 0.0)
-        lines.append(f"| {label} ({dim}) | {_fmt(b)} | {_fmt(a)} | {_pct(b, a)} |")
-    lines.append(
-        f"| **综合均分** | {_fmt(before['overall'])} | {_fmt(after['overall'])} | {_pct(before['overall'], after['overall'])} |"
+    scored_ids = {left["topic_id"] for left, _ in scored}
+    lines.extend(
+        f"| {k} | {_status(left)} | {_status(right)} | {'是' if k in scored_ids else '否'} |"
+        for k, left, right in rows
     )
-    return "\n".join(lines)
-
-
-def _resume_bullets(
-    before: Dict[str, Any],
-    after: Dict[str, Any],
-    warm: Optional[Dict[str, Any]],
-    parallel_probe: Optional[str],
-) -> str:
-    expanded_pct = _pct(float(before["merged_total"]), float(after["merged_total"]))
-    kept_pct = _pct(float(before["kept_total"]), float(after["kept_total"]))
-    token_pct = _pct(float(before["input_tokens"]), float(after["input_tokens"]))
-    qual_pct = _pct(before["overall"], after["overall"])
-    qual_abs = after["overall"] - before["overall"]
-
-    bullets = [
-        f"- **自动化评测框架**：设计 LLM-as-Judge 评测流程，同一 judge 模型对 {after['topics']} 个"
-        f" 研究主题按 5 维（覆盖度/忠实度/引用/结构/深度）量化打分（1-5）；优化后综合均分"
-        f" {_fmt(before['overall'])} → {_fmt(after['overall'])}（{qual_pct}，样本内噪声水平≈±0.4）",
-    ]
-
-    if parallel_probe and "," in parallel_probe:
-        serial_s, parallel_s = (float(x) for x in parallel_probe.split(","))
-        speedup = serial_s / parallel_s if parallel_s else 0.0
-        pct = (1 - parallel_s / serial_s) * 100 if serial_s else 0.0
-        bullets.append(
-            f"- **任务并行化**：(受控探针，同一 {after['expanded_queries']} 条真实查询、排除 LLM 延迟噪声)"
-            f" 串行检索 {serial_s:.1f}s → 4 线程并行 {parallel_s:.1f}s（{speedup:.1f}×，{pct:.0f}%）；"
-            f" 端到端基准因单次 LLM 调用延迟剧烈波动（167s→1504s）不作为并行化证据。"
-        )
+    if pairs:
+        lines += [
+            "",
+            "## 配对运行指标",
+            "",
+            *_metric_table(pairs),
+            "",
+            "端到端耗时包含本轮实际执行的各阶段，重放会跳过规划或扩展。实际 token 仅在配对两侧全部研究模型调用成功且用量齐全时汇总，judge 用量另计。字符估计仅覆盖总结与报告的部分输入输出。",
+        ]
+    if scored:
+        lines += [
+            "",
+            "## 配对评分",
+            "",
+            f"评审模型 `{before['judge_model']}`，量表 `{before['rubric_version']}`。",
+            "",
+            "| 维度 | 左侧均分 | 右侧均分 | 分差 |",
+            "| --- | ---: | ---: | ---: |",
+        ]
+        all_b, all_a = [], []
+        for key, label in DIMENSIONS.items():
+            b = statistics.mean(_scores(left)[key] for left, _ in scored)
+            a = statistics.mean(_scores(right)[key] for _, right in scored)
+            all_b.append(b)
+            all_a.append(a)
+            lines.append(f"| {label} | {b:.2f} | {a:.2f} | {a - b:+.2f} |")
+        b, a = statistics.mean(all_b), statistics.mean(all_a)
+        lines.append(f"| 五维均分 | {b:.2f} | {a:.2f} | {a - b:+.2f} |")
     else:
-        bullets.append(
-            "- **任务并行化**：`ThreadPoolExecutor` 任务级并发已实现并实测正确（受控探针结论见"
-            " `eval/parallel_probe.py`）；端到端基准被单次 LLM 调用延迟噪声淹没，不做无依据的耗时声称。"
-        )
+        lines += ["", "评分缺少有效配对，或两阶段的评审模型、量表版本缺失或不同。"]
+    return "\n".join(lines) + "\n"
 
-    if warm is not None:
-        cache_search_pct = _pct(float(after["search_real"]), float(warm["search_real"]))
-        cache_e2e_pct = _pct(after["e2e_seconds_mean"], warm["e2e_seconds_mean"])
-        bullets.append(
-            f"- **检索增强·语义缓存**：同一检索负载冷缓存→热缓存后真实搜索调用"
-            f" {_fmt(after['search_real'],0)} → {_fmt(warm['search_real'],0)}（{cache_search_pct}，命中率 100%），"
-            f" 平均端到端耗时 {_fmt(after['e2e_seconds_mean'],1)}s → {_fmt(warm['e2e_seconds_mean'],1)}s（{cache_e2e_pct}）；"
-        )
-    bullets.append(
-        f"- **检索增强·查询扩展+重排**：候选检索结果 {_fmt(before['merged_total'],0)} → {_fmt(after['merged_total'],0)}"
-        f"（{expanded_pct} 覆盖面），重排截断后再保留 {_fmt(after['kept_total'],0)} 条（{kept_pct}，精化）；"
-        f" 估计输入 token {_fmt(before['input_tokens'],0)} → {_fmt(after['input_tokens'],0)}（{token_pct}）。"
-    )
 
-    return "\n".join(bullets)
+def _workload(record: dict) -> dict:
+    return {t["task_id"]: t["queries_expanded"] for t in record["metrics"]["tasks"]}
+
+
+def warm_comparison(cold: dict, warm: dict, cold_digest: str) -> str:
+    """Compare only exact cold/warm replay of the same successful queries."""
+    if (
+        cold["phase"] != "after"
+        or warm["phase"] != "after_warm"
+        or warm.get("source_sha256") != cold_digest
+    ):
+        raise ValueError("warm output must reference this exact cold after JSON")
+    _, pairs = _paired_docs(cold, warm)
+    if cold.get("settings") != warm.get("settings") or any(
+        _workload(left) != _workload(right) for left, right in pairs
+    ):
+        raise ValueError("cold/warm settings or expanded queries differ")
+    lines = [
+        "",
+        "## 缓存重放",
+        "",
+        f"左侧为冷启动，右侧为同一检索负载的热启动，有效配对 {len(pairs)} 组。",
+    ]
+    if pairs:
+        lines += [
+            "",
+            *_metric_table(pairs),
+            "",
+            "热启动跳过规划和查询扩展。缓存命中与派发次数可直接比较。",
+        ]
+    return "\n".join(lines) + "\n"
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Compare benchmark phases")
-    parser.add_argument("--before", required=True, help="glob of before JSON")
-    parser.add_argument("--after", required=True, help="glob of after JSON")
-    parser.add_argument("--after-warm", default="", help="glob of after_warm JSON (optional)")
-    parser.add_argument("--out", default="eval/results/comparison.md")
+    """Read one file per phase, refusing ambiguous glob matches."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--before", required=True)
+    parser.add_argument("--after", required=True)
+    parser.add_argument("--after-warm")
     parser.add_argument(
-        "--parallel-probe",
-        default="",
-        help='"serial_sec,parallel_sec" from eval/parallel_probe.py, e.g. "47.0,11.4"',
+        "--parallel-probe", help="JSON artifact from eval.parallel_probe"
     )
+    parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-
-    before_doc = _load_json(args.before)
-    after_doc = _load_json(args.after)
-    before = aggregate(before_doc)
-    after = aggregate(after_doc)
-
-    warm: Optional[Dict[str, Any]] = None
-    warm_doc: Optional[Dict[str, Any]] = None
-    warm_section = ""
+    before, _ = _load(args.before)
+    after, after_digest = _load(args.after)
+    body = compare(before, after)
     if args.after_warm:
-        warm_doc = _load_json(args.after_warm)
-        warm = aggregate(warm_doc)
-        warm_section = f"""
-## 语义缓存二次运行对照（after → after_warm）
-
-| 指标 | after (冷缓存) | after_warm (热缓存) | 变化 |
-| --- | --- | --- | --- |
-| 真实搜索调用 | {after['search_real']} | {warm['search_real']} | {_pct(float(after['search_real']), float(warm['search_real']))} |
-| 缓存命中 | {after['cache_hits']} | {warm['cache_hits']} | {_pct(float(after['cache_hits']), float(warm['cache_hits']))} |
-| 平均端到端耗时 (s) | {_fmt(after['e2e_seconds_mean'])} | {_fmt(warm['e2e_seconds_mean'])} | {_pct(after['e2e_seconds_mean'], warm['e2e_seconds_mean'])} |
-"""
-
-    doc = f"""# 深度研究 Agent 优化前后对比
-
-- 生成时间: {after_doc.get('generated_at', '')}
-- 主题数: before={before['topics']}, after={after['topics']}, after_warm={warm['topics'] if warm else '-'}
-- before 关闭: {before_doc.get('optimizations_enabled', {})}
-- after 开启: {after_doc.get('optimizations_enabled', {})}
-- 研究模型: before={before_doc.get('research_model') or '未记录'}, after={after_doc.get('research_model') or '未记录'}{f", after_warm={warm_doc.get('research_model')}" if warm_doc else ""}
-- judge 模型: before={before_doc.get('judge_model') or '未记录'}, after={after_doc.get('judge_model') or '未记录'}（跨阶段必须一致才可比）
-
-> ⚠️ 测量说明：端到端耗时几乎由单次 LLM 调用延迟主导，同一主题两次运行可差 167s Vs 1504s；
-> 因此 before↔after 的 e2e 对比不作为 P2 并行化证据（并行化证据见 `--parallel-probe` 受控探针）；
-> after↔after_warm 为同一查询负载的冷/热缓存对照，可控无混淆。
-
-## 指标对比
-
-{_table(before, after)}
-{warm_section}
-## 可直接用于简历的量化结论
-
-{_resume_bullets(before, after, warm, args.parallel_probe)}
-
-## per-topic 明细
-
-### before
-
-| 主题 | 等级 | 端到端(s) | 真实搜索 | 缓存命中 | 综合分 |
-| --- | --- | --- | --- | --- | --- |
-"""
-    for t in before_doc["topics"]:
-        m = t.get("metrics") or {}
-        j = (t.get("judge") or {}).get("scores") or {}
-        overall = _mean([j[d] for d in DIMENSIONS if isinstance(j.get(d), (int, float))])
-        doc += (
-            f"| {t['topic']} | {t.get('level','')} | {t.get('e2e_seconds',0)} | "
-            f"{m.get('search',{}).get('real_calls',0)} | {m.get('search',{}).get('cache_hits',0)} | {_fmt(overall)} |\n"
+        warm, _ = _load(args.after_warm)
+        body += warm_comparison(after, warm, after_digest)
+    if args.parallel_probe:
+        probe, _ = _load(args.parallel_probe)
+        if probe["replay_sha256"] != after_digest or not probe.get("summary"):
+            parser.error("probe must be successful and use the selected after artifact")
+        body += (
+            f"\n## 检索批次并发探针\n\n{probe['query_count']} 条去重查询，{probe['workers']} 个并行工作线程，"
+            f"{len(probe['rounds'])} 对重复测量，轮内加速比的中位数为 {probe['summary']['median_paired_speedup']:.2f} 倍。\n"
         )
-
-    doc += "\n### after\n\n| 主题 | 等级 | 端到端(s) | 真实搜索 | 缓存命中 | 综合分 |\n| --- | --- | --- | --- | --- | --- |\n"
-    for t in after_doc["topics"]:
-        m = t.get("metrics") or {}
-        j = (t.get("judge") or {}).get("scores") or {}
-        overall = _mean([j[d] for d in DIMENSIONS if isinstance(j.get(d), (int, float))])
-        doc += (
-            f"| {t['topic']} | {t.get('level','')} | {t.get('e2e_seconds',0)} | "
-            f"{m.get('search',{}).get('real_calls',0)} | {m.get('search',{}).get('cache_hits',0)} | {_fmt(overall)} |\n"
-        )
-
-    out = Path(args.out)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    out = args.out or Path(f"eval/results/comparison_{stamp}.md")
+    if out.exists():
+        parser.error(f"output already exists; select a new path: {out}")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(doc, encoding="utf-8")
-    print(doc)
-    print(f"\nSaved -> {out}")
+    out.write_text(body, encoding="utf-8")
+    sys.stdout.write(f"{out}\n")
 
 
 if __name__ == "__main__":

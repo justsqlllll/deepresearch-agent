@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'">
+  <meta name="theme-color" content="#f6f6f0">
+  <title>研寻 · 深度研究工作台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <header class="mast"><div class="wrap mast-inner">
+    <a class="brand" href="/" aria-label="研寻首页"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>研寻</a>
+    <span class="wordmark" lang="en">Research Desk</span>
+    <a class="api" href="/docs">接口文档 <span aria-hidden="true">↗</span></a>
+  </div></header>
+  <main class="wrap">
+    <section aria-labelledby="desk-title">
+      <div class="intro"><h1 id="desk-title">深度研究工作台</h1>
+        <p>提出研究问题，跟踪检索过程，阅读有据可查的报告。</p>
+      </div>
+      <div class="composer-grid">
+        <form id="composer" class="card compose">
+          <div class="topic-head"><label for="topic">研究主题</label><span id="count">0 / 2000</span></div>
+          <textarea id="topic" rows="3" maxlength="2000" required placeholder="你想深入了解什么？可以指定时间范围、对比对象或关注指标。"></textarea>
+          <div class="examples" aria-label="填入示例主题"><span>试试</span><button type="button" data-example="比较长时储能的主流技术路线、商业化进展及成本依据">长时储能</button><button type="button" data-example="研究城市污水回用的主要工艺、适用场景及监测指标">再生水利用</button></div>
+          <div class="compose-foot">
+            <div class="mode-picker">
+              <fieldset id="modes" aria-describedby="mode-help"><legend>研究模式</legend>
+                <label><input type="radio" name="research_mode" value="standard" checked><span>标准研究</span></label>
+                <label><input type="radio" name="research_mode" value="brief"><span>快速概览</span></label>
+              </fieldset>
+              <p id="mode-help">拆解多个子问题，综合各方证据。</p>
+            </div>
+            <div class="actions"><button type="button" id="stop" class="secondary" hidden>停止研究</button><button id="start" class="primary" type="submit">开始研究 <span aria-hidden="true">→</span></button></div>
+          </div>
+        </form>
+        <aside class="path" aria-labelledby="path-title">
+          <h2 id="path-title">研究路径</h2>
+          <ol id="stages"><li><b>规划</b><span>拆解问题，确定检索方向</span></li><li><b>检索与归纳</b><span>并行查找来源，整理证据</span></li><li><b>撰写报告</b><span>汇总结论，核对引用</span></li></ol>
+        </aside>
+      </div>
+    </section>
+    <section class="results" aria-labelledby="results-title">
+      <div class="results-head"><h2 id="results-title">研究记录</h2><div class="run-info"><span id="clock" hidden></span><span class="pill" id="status" role="status">尚未开始</span></div></div>
+      <div id="notice" role="status" hidden></div>
+      <div class="tabs" role="tablist" aria-label="研究记录视图">
+        <button id="tab-activity" role="tab" type="button" aria-selected="true" aria-controls="activity">任务进度</button>
+        <button id="tab-sources" role="tab" type="button" aria-selected="false" tabindex="-1" aria-controls="sources">来源 <span id="source-count">0</span></button>
+        <button id="tab-report" role="tab" type="button" aria-selected="false" tabindex="-1" aria-controls="report">研究报告</button>
+      </div>
+      <div id="activity" class="panel" role="tabpanel" aria-labelledby="tab-activity" tabindex="0">
+        <p class="empty" id="activity-empty">开始研究后，可在这里查看任务、检索轮次与阶段性总结。</p>
+        <div id="tasks"></div><details id="tools" hidden><summary>工具调用记录</summary><ol id="tool-items"></ol></details>
+      </div>
+      <div id="sources" class="panel" role="tabpanel" aria-labelledby="tab-sources" tabindex="0" hidden>
+        <p class="empty" id="sources-empty">收集到的网页来源与证据摘录会显示在这里。</p><div id="source-list"></div>
+      </div>
+      <div id="report" class="panel" role="tabpanel" aria-labelledby="tab-report" tabindex="0" hidden>
+        <p class="empty" id="report-empty">报告生成后，可在这里阅读结论、追溯引用并导出 Markdown。</p>
+        <div class="report-head"><p id="report-metrics"></p><button type="button" class="secondary" id="download" hidden>下载 Markdown ↓</button></div><article id="report-body"></article>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

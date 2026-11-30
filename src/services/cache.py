@@ -1,158 +1,204 @@
-"""Persistent semantic search cache.
-
-Avoids paying for / waiting on identical-or-near-identical repeated web searches:
-
-* exact lookup on a normalised query (lowercase, punctuation stripped)
-* fuzzy lookup using Jaccard similarity over token sets (threshold 0.60)
-* per-backend buckets, TTL expiry, JSON persistence across runs (thread-safe)
-
-The cache stores the *raw search payload* so results can be re-fed through the
-same formatting path without any special-casing.
-"""
+"""Persistent search cache with TTLs, exact replay, and atomic cross-process updates."""
 
 from __future__ import annotations
 
 import json
 import logging
-import re
+import math
+import os
+import tempfile
 import threading
 import time
+import unicodedata
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional
+from typing import Any
 
 logger = logging.getLogger(__name__)
-
 SIMILARITY_THRESHOLD = 0.60
-
-_TOKEN_SPLIT = re.compile(r"[^0-9a-zA-Z一-鿿]+")
 
 
 def normalize_query(query: str) -> str:
-    """Normalise a query for cache-keying: strip punctuation, squeeze whitespace."""
-    text = " ".join(str(query or "").lower().split())
-    return _TOKEN_SPLIT.sub(" ", text).strip()
-
-
-def _tokens(text: str) -> set[str]:
-    return {t for t in normalize_query(text).split() if t}
+    """Fold case and whitespace while keeping operators, dates and language names distinct."""
+    return " ".join(unicodedata.normalize("NFC", query).casefold().split())
 
 
 def jaccard(a: Iterable[str], b: Iterable[str]) -> float:
-    """Jaccard similarity between two token collections (0.0 - 1.0)."""
-    set_a, set_b = set(a), set(b)
-    if not set_a and not set_b:
-        return 0.0
-    union = set_a | set_b
-    return len(set_a & set_b) / len(union)
+    """Return the ratio of shared terms to all distinct terms."""
+    left, right = set(a), set(b)
+    return len(left & right) / len(left | right) if left or right else 0.0
+
+
+@contextmanager
+def _file_lock(path: Path) -> Iterator[None]:
+    """Serialize writers across processes. Use a stable sibling of the replaced file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            if handle.tell() == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 class SearchCache:
-    """Thread-safe, TTL-aware, JSON-persisted cache for search payloads."""
+    """Store backend payloads by mode and query. Fuzzy lookup is explicitly opt-in."""
 
-    def __init__(self, path: str = "./search_cache.json", ttl_hours: int = 48) -> None:
-        self._path = Path(path)
+    def __init__(
+        self,
+        path: str = "./search_cache.json",
+        ttl_hours: int = 48,
+        *,
+        allow_similar: bool = False,
+    ) -> None:
+        """Initialize a lazy cache reader for one snapshot file."""
+        self._path = Path(path).resolve()
+        self._lock_path = self._path.with_name(self._path.name + ".lock")
         self._ttl_seconds = ttl_hours * 3600
+        self._allow_similar = allow_similar
         self._lock = threading.Lock()
-        self._data: Dict[str, Dict[str, Dict[str, Any]]] = {}
-        self._load()
+        self._data: dict[str, dict[str, dict[str, Any]]] = {}
+        self._signature: tuple[int, int, int] | None = None
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
-    def get(self, query: str, backend: str = "tavily") -> Optional[Dict[str, Any]]:
-        """Return a cached payload for ``query`` (exact or similar), else None.
-
-        The returned dict contains the stored ``results`` plus ``_from_cache``.
-        """
+    def get(self, query: str, backend: str = "tavily") -> dict[str, Any] | None:
+        """Return a detached copy of a fresh payload from this backend bucket."""
+        key = normalize_query(query)
         with self._lock:
+            self._refresh()
             bucket = self._data.get(backend, {})
-            if not bucket:
-                return None
-
             now = time.time()
-            norm = normalize_query(query)
-            exact = bucket.get(norm)
-            if exact is not None and self._fresh(exact, now):
-                return {"results": exact["results"], "_from_cache": True}
-
-            candidate = self._best_similar(bucket, norm, now)
-            if candidate is not None:
-                return {"results": candidate["results"], "_from_cache": True}
-
-        return None
-
-    def put(self, query: str, payload: Dict[str, Any], backend: str = "tavily") -> None:
-        """Store search results for ``query`` under the given backend bucket."""
-        results = payload.get("results", []) if isinstance(payload, dict) else []
-        with self._lock:
-            bucket = self._data.setdefault(backend, {})
-            bucket[normalize_query(query)] = {
-                "results": results,
-                "ts": time.time(),
+            entry = bucket.get(key)
+            if not self._fresh(entry, now) and self._allow_similar:
+                terms = key.split()
+                entry = None
+                best = SIMILARITY_THRESHOLD
+                for other_key, other in bucket.items():
+                    if self._fresh(other, now):
+                        similarity = jaccard(terms, other_key.split())
+                        if similarity > best:
+                            entry, best = other, similarity
+            if not self._fresh(entry, now):
+                return None
+            return {
+                **deepcopy(
+                    {name: value for name, value in entry.items() if name != "ts"}
+                ),
+                "_from_cache": True,
             }
-            self._prune(bucket)
-            self._save()
+
+    def put(self, query: str, payload: dict[str, Any], backend: str = "tavily") -> None:
+        """Cache successful nonempty evidence, preserving the resolved backend and answer."""
+        key = normalize_query(query)
+        if (
+            not key
+            or not isinstance(payload, dict)
+            or not isinstance(payload.get("results"), list)
+        ):
+            return
+        if not payload["results"] or self._ttl_seconds <= 0:
+            return
+
+        with self._lock:
+            try:
+                with _file_lock(self._lock_path):
+                    self._refresh()
+                    now = time.time()
+                    data = {
+                        name: {k: e for k, e in entries.items() if self._fresh(e, now)}
+                        for name, entries in self._data.items()
+                    }
+                    data = {name: entries for name, entries in data.items() if entries}
+                    entry = {
+                        k: deepcopy(payload[k])
+                        for k in ("results", "answer", "backend", "notices")
+                        if k in payload
+                    }
+                    data.setdefault(backend, {})[key] = {**entry, "ts": now}
+                    self._save(data)
+            except (OSError, ValueError, TypeError) as exc:
+                logger.warning("Search cache write skipped (%s)", type(exc).__name__)
 
     def clear(self) -> None:
-        """Wipe all cached entries (used by the eval harness for before runs)."""
-        with self._lock:
-            self._data.clear()
-            self._save()
+        """Atomically remove entries from all buckets."""
+        with self._lock, _file_lock(self._lock_path):
+            self._save({})
 
     @property
     def size(self) -> int:
+        """Count usable entries across buckets."""
         with self._lock:
-            return sum(len(bucket) for bucket in self._data.values())
-
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
-    def _fresh(self, entry: Dict[str, Any], now: float) -> bool:
-        return (now - float(entry.get("ts", 0.0))) < self._ttl_seconds
-
-    def _best_similar(
-        self, bucket: Dict[str, Dict[str, Any]], norm: str, now: float
-    ) -> Optional[Dict[str, Any]]:
-        """Find the freshest entry whose token overlap with the query passes threshold."""
-        query_tokens = _tokens(norm)
-        best: Optional[Dict[str, Any]] = None
-        best_score = SIMILARITY_THRESHOLD
-        for norm_key, entry in bucket.items():
-            if not self._fresh(entry, now):
-                continue
-            if norm_key == norm:
-                continue
-            score = jaccard(query_tokens, _tokens(norm_key))
-            if score > best_score:
-                best_score = score
-                best = entry
-        return best
-
-    def _prune(self, bucket: Dict[str, Dict[str, Any]]) -> None:
-        now = time.time()
-        expired = [key for key, entry in bucket.items() if not self._fresh(entry, now)]
-        for key in expired:
-            del bucket[key]
-        if expired:
-            logger.info("Search cache pruned %d expired entries", len(expired))
-
-    def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            self._data = json.loads(self._path.read_text(encoding="utf-8"))
-            if not isinstance(self._data, dict):
-                self._data = {}
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("Failed to load search cache from %s: %s", self._path, exc)
-            self._data = {}
-
-    def _save(self) -> None:
-        try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(
-                json.dumps(self._data, ensure_ascii=False, indent=1),
-                encoding="utf-8",
+            self._refresh()
+            now = time.time()
+            return sum(
+                self._fresh(e, now)
+                for bucket in self._data.values()
+                for e in bucket.values()
             )
-        except OSError as exc:
-            logger.warning("Failed to persist search cache to %s: %s", self._path, exc)
+
+    def _fresh(self, entry: dict[str, Any] | None, now: float) -> bool:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("results"), list)
+            or not entry["results"]
+        ):
+            return False
+        ts = entry.get("ts")
+        return (
+            isinstance(ts, (float, int))
+            and math.isfinite(ts)
+            and 0 <= now - ts < self._ttl_seconds
+        )
+
+    def _refresh(self) -> None:
+        """Reload changed snapshots, including older JSON entries containing just results/ts."""
+        try:
+            stat = self._path.stat()
+            signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+            if self._signature == signature:
+                return
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            self._data = (
+                {k: v for k, v in data.items() if isinstance(v, dict)}
+                if isinstance(data, dict)
+                else {}
+            )
+            self._signature = signature
+        except FileNotFoundError:
+            self._data, self._signature = {}, None
+        except (OSError, ValueError) as exc:
+            self._data, self._signature = {}, None
+            logger.warning("Search cache unavailable (%s)", type(exc).__name__)
+
+    def _save(self, data: dict[str, dict[str, dict[str, Any]]]) -> None:
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", dir=self._path.parent, delete=False
+            ) as handle:
+                temp_path = Path(handle.name)
+                json.dump(data, handle, ensure_ascii=False, separators=(",", ":"))
+            os.replace(temp_path, self._path)
+            self._data = data
+            stat = self._path.stat()
+            self._signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)

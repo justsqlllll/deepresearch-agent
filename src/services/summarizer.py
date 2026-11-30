@@ -1,125 +1,152 @@
-"""Task summarization utilities."""
+"""Generate evidence-grounded task summaries without exposing tools to web content."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from typing import Tuple
+import json
+import time
+from collections.abc import Callable, Iterable, Iterator
 
-from runtime.agent import ResearchAgent
-
-from models import SummaryState, TodoItem
 from config import Configuration
-from utils import strip_thinking_tokens
-from services.notes import build_note_guidance
-from services.text_processing import strip_tool_calls
+from models import SummaryState, TodoItem
+from runtime.agent import ResearchAgent
+from runtime.tools import TOOL_CALL_MARKER, strip_tool_calls
+
+
+def _possible_prefix(text: str, marker: str) -> int:
+    """Return how many trailing characters could begin a marker in the next chunk."""
+    for size in range(min(len(text), len(marker) - 1), 0, -1):
+        if text.endswith(marker[:size]):
+            return size
+    return 0
+
+
+def _without_thinking(chunks: Iterable[str], enabled: bool) -> Iterator[str]:
+    if not enabled:
+        yield from chunks
+        return
+    pending = ""
+    hidden = False
+    for chunk in chunks:
+        pending += chunk
+        while pending:
+            marker = "</think>" if hidden else "<think>"
+            position = pending.find(marker)
+            if position < 0:
+                keep = _possible_prefix(pending, marker)
+                end = len(pending) - keep
+                if not hidden and end:
+                    yield pending[:end]
+                pending = pending[end:]
+                break
+            if not hidden and position:
+                yield pending[:position]
+            pending = pending[position + len(marker) :]
+            hidden = not hidden
+    if pending and not hidden:
+        yield pending
+
+
+def _visible_chunks(chunks: Iterable[str], remove_thinking: bool) -> Iterator[str]:
+    """Suppress protocol text even when its opening marker crosses SSE chunks."""
+    pending = ""
+    in_protocol_tail = False
+    for chunk in _without_thinking(chunks, remove_thinking):
+        pending += chunk
+        if in_protocol_tail:
+            continue
+        position = pending.find(TOOL_CALL_MARKER)
+        if position >= 0:
+            if position:
+                yield pending[:position]
+            pending = pending[position:]
+            in_protocol_tail = True
+        else:
+            end = len(pending) - _possible_prefix(pending, TOOL_CALL_MARKER)
+            if end:
+                yield pending[:end]
+            pending = pending[end:]
+    if pending:
+        cleaned = strip_tool_calls(pending)
+        if cleaned and not TOOL_CALL_MARKER.startswith(cleaned):
+            yield cleaned
+
+
+def _batch_chunks(chunks: Iterable[str]) -> Iterator[str]:
+    """Forward first text immediately, then combine small adjacent model deltas."""
+    buffer: list[str] = []
+    size = 0
+    last = None
+    try:
+        for text in chunks:
+            if not text:
+                continue
+            now = time.monotonic()
+            buffer.append(text)
+            size += len(text)
+            if last is None or size >= 128 or now - last >= 0.08:
+                yield "".join(buffer)
+                buffer.clear()
+                size = 0
+                last = now
+    except Exception:
+        if buffer:
+            yield "".join(buffer)
+        raise
+    if buffer:
+        yield "".join(buffer)
 
 
 class SummarizationService:
-    """Handles synchronous and streaming task summarization."""
+    """Share the same prompt and output filtering between sync and stream modes."""
 
     def __init__(
-        self,
-        summarizer_factory: Callable[[], ResearchAgent],
-        config: Configuration,
+        self, summarizer_factory: Callable[[], ResearchAgent], config: Configuration
     ) -> None:
+        """Bind the stateless research role and stream filtering settings."""
         self._agent_factory = summarizer_factory
         self._config = config
 
+    def build_prompt(self, state: SummaryState, task: TodoItem, context: str) -> str:
+        """Provide explicit evidence boundaries for the model."""
+        details = {
+            "主题": state.research_topic,
+            "任务": task.title,
+            "目标": task.intent,
+            "查询": task.query,
+        }
+        return (
+            f"{json.dumps(details, ensure_ascii=False)}\n检索证据（JSON）：\n{context}"
+        )
+
     def summarize_task(self, state: SummaryState, task: TodoItem, context: str) -> str:
-        """Generate a task-specific summary using the summarizer agent."""
-
-        prompt = self._build_prompt(state, task, context)
-
+        """Generate a summary for one task."""
         agent = self._agent_factory()
         try:
-            response = agent.run(prompt)
+            response = agent.run(self.build_prompt(state, task, context))
+            return "".join(
+                _visible_chunks([response], self._config.strip_thinking_tokens)
+            ).strip()
         finally:
             agent.clear_history()
 
-        summary_text = response.strip()
-        if self._config.strip_thinking_tokens:
-            summary_text = strip_thinking_tokens(summary_text)
-
-        summary_text = strip_tool_calls(summary_text).strip()
-
-        return summary_text or "暂无可用信息"
-
     def stream_task_summary(
-        self, state: SummaryState, task: TodoItem, context: str
-    ) -> Tuple[Iterator[str], Callable[[], str]]:
-        """Stream the summary text for a task while collecting full output."""
-
-        prompt = self._build_prompt(state, task, context)
-        remove_thinking = self._config.strip_thinking_tokens
-        raw_buffer = ""
-        visible_output = ""
-        emit_index = 0
+        self,
+        state: SummaryState,
+        task: TodoItem,
+        context: str,
+    ) -> tuple[Iterator[str], Callable[[], str]]:
+        """Return visible chunks and an accessor for their accumulated text."""
         agent = self._agent_factory()
+        parts: list[str] = []
 
-        def flush_visible() -> Iterator[str]:
-            nonlocal emit_index, raw_buffer
-            while True:
-                start = raw_buffer.find("<think>", emit_index)
-                if start == -1:
-                    if emit_index < len(raw_buffer):
-                        segment = raw_buffer[emit_index:]
-                        emit_index = len(raw_buffer)
-                        if segment:
-                            yield segment
-                    break
-
-                if start > emit_index:
-                    segment = raw_buffer[emit_index:start]
-                    emit_index = start
-                    if segment:
-                        yield segment
-
-                end = raw_buffer.find("</think>", start)
-                if end == -1:
-                    break
-                emit_index = end + len("</think>")
-
-        def generator() -> Iterator[str]:
-            nonlocal raw_buffer, visible_output, emit_index
+        def generate() -> Iterator[str]:
             try:
-                for chunk in agent.stream_run(prompt):
-                    raw_buffer += chunk
-                    if remove_thinking:
-                        for segment in flush_visible():
-                            visible_output += segment
-                            if segment:
-                                yield segment
-                    else:
-                        visible_output += chunk
-                        if chunk:
-                            yield chunk
+                chunks = agent.stream_run(self.build_prompt(state, task, context))
+                visible = _visible_chunks(chunks, self._config.strip_thinking_tokens)
+                for text in _batch_chunks(visible):
+                    parts.append(text)
+                    yield text
             finally:
-                if remove_thinking:
-                    for segment in flush_visible():
-                        visible_output += segment
-                        if segment:
-                            yield segment
                 agent.clear_history()
 
-        def get_summary() -> str:
-            if remove_thinking:
-                cleaned = strip_thinking_tokens(visible_output)
-            else:
-                cleaned = visible_output
-
-            return strip_tool_calls(cleaned).strip()
-
-        return generator(), get_summary
-
-    def _build_prompt(self, state: SummaryState, task: TodoItem, context: str) -> str:
-        """Construct the summarization prompt shared by both modes."""
-
-        return (
-            f"任务主题：{state.research_topic}\n"
-            f"任务名称：{task.title}\n"
-            f"任务目标：{task.intent}\n"
-            f"检索查询：{task.query}\n"
-            f"任务上下文：\n{context}\n"
-            f"{build_note_guidance(task)}\n"
-            "请按照以上协作要求先同步笔记，然后返回一份面向用户的 Markdown 总结（仍遵循任务总结模板）。"
-        )
+        return generate(), lambda: "".join(parts).strip()

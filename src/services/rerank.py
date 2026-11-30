@@ -1,91 +1,94 @@
-"""Lexical relevance reranking for merged search results.
-
-Zero-Latency pipeline stage: no extra LLM call. Each source is scored by token
-overlap between the query/intent and the source title+snippet (titles weighted
-heavily since snippets are already noisy). Entries with the same URL are first
-de-duplicated (keeping the richest variant), then the top-k best are returned.
-
-Heuristics are deliberately simple and deterministic so the stage can be unit
-tested without any network or model dependency.
-"""
+"""Deterministic bilingual lexical reranking and conservative web URL deduplication."""
 
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Iterable, List
+import unicodedata
+from collections.abc import Iterable
+from typing import Any
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
-_TITLE_BONUS = 2.0
-_SNIPPET_WEIGHT = 1.0
+_TERM_RE = re.compile(r"[\u3400-\u9fff]+|[^\W_\u3400-\u9fff]+", re.UNICODE)
 _MAX_SNIPPET_CHARS = 800
-
-_TOKEN_RE = re.compile(r"[0-9a-zA-Z一-鿿]+")
-
-
-def _tokenize(text: str) -> List[str]:
-    return [tok.lower() for tok in _TOKEN_RE.findall(text or "")]
+_TRACKING_PARAMS = {"gclid", "fbclid", "msclkid"}
 
 
-def _overlap_score(tokens: List[str], reference_tokens: set[str]) -> float:
-    """Weighted token overlap: shared unique tokens count, scaled by query size.
+def _terms(text: str) -> set[str]:
+    """Use words for Latin text and overlapping bigrams for unsegmented Han text."""
+    terms = set()
+    for token in _TERM_RE.findall(unicodedata.normalize("NFKC", text).casefold()):
+        if "\u3400" <= token[0] <= "\u9fff" and len(token) > 1:
+            terms.update(token[i : i + 2] for i in range(len(token) - 1))
+        else:
+            terms.add(token)
+    return terms
 
-    Longer queries weight hits slightly more so a single weak overlap cannot
-    dominate the ranking; each additional matching token still adds value.
-    """
-    if not reference_tokens:
-        return 0.0
-    matched = set(tokens) & reference_tokens
-    return len(matched) * (1.0 + 0.05 * len(reference_tokens))
+
+def canonical_url(url: str) -> str | None:
+    """Group equivalent HTTP URLs while preserving case-sensitive paths and query order."""
+    if any(ch.isspace() or ord(ch) < 32 for ch in url) or "\\" in url:
+        return None
+    try:
+        parts = urlsplit(url)
+        if (
+            parts.scheme not in {"https", "http"}
+            or not parts.hostname
+            or parts.username is not None
+        ):
+            return None
+        host = parts.hostname.lower()
+        if ":" in host:  # IPv6 authority
+            host = f"[{host}]"
+        if parts.port is not None and (parts.scheme, parts.port) not in {
+            ("https", 443),
+            ("http", 80),
+        }:
+            host = f"{host}:{parts.port}"
+    except ValueError:
+        return None
+
+    retained = []
+    for field in parts.query.split("&"):
+        name = unquote_plus(field.partition("=")[0]).casefold()
+        if not (name.startswith("utm_") or name in _TRACKING_PARAMS):
+            retained.append(field)
+    return urlunsplit((parts.scheme, host, parts.path or "/", "&".join(retained), ""))
 
 
-def score_source(source: Dict[str, Any], query: str, intent: str) -> float:
-    """Compute a deterministic relevance score in [0, ~30] for one source."""
-    title = str(source.get("title") or source.get("url") or "")
-    content = str(source.get("content") or "")
+def _score(source: dict[str, Any], query_terms: set[str]) -> float:
+    title = str(source.get("title") or "")
+    snippet = str(source.get("content") or source.get("raw_content") or "")
+    return 2 * len(_terms(title) & query_terms) + len(
+        _terms(snippet[:_MAX_SNIPPET_CHARS]) & query_terms
+    )
 
-    query_tokens = set(_tokenize(f"{query} {intent}"))
-    title_score = _overlap_score(_tokenize(title), query_tokens)
-    snippet_score = _overlap_score(_tokenize(content[:_MAX_SNIPPET_CHARS]), query_tokens)
 
-    url = str(source.get("url") or "")
-    position_bonus = 0.5 if url.split("/")[-2:-1] and re.match(r"^https?://", url) else 0.0
-
-    return _TITLE_BONUS * title_score + _SNIPPET_WEIGHT * snippet_score + position_bonus
+def score_source(source: dict[str, Any], query: str, intent: str) -> float:
+    """Score title matches twice as highly as excerpt matches."""
+    return _score(source, _terms(f"{query} {intent}"))
 
 
 def rerank_results(
-    results: Iterable[Dict[str, Any]],
-    query: str,
-    intent: str,
-    top_k: int,
-) -> List[Dict[str, Any]]:
-    """De-duplicate by URL, score, sort descending, keep top_k (best-variant merge).
-
-    ``top_k <= 0`` returns the de-duplicated list in original order (rerank off).
-    """
-
-    deduped: Dict[str, Dict[str, Any]] = {}
+    results: Iterable[dict[str, Any]], query: str, intent: str, top_k: int
+) -> list[dict[str, Any]]:
+    """Keep the richest copy per URL. Ties preserve the order of the first appearance."""
+    deduped: dict[str, dict[str, Any]] = {}
     for item in results:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or not isinstance(item.get("url"), str):
             continue
-        url = str(item.get("url") or "")
-        if not url:
+        key = canonical_url(item["url"].strip())
+        if not key:
             continue
-        existing = deduped.get(url)
-        if existing is None:
-            deduped[url] = item
-            continue
-        # keep the variant with the richest content
-        if len(str(item.get("content") or "")) > len(str(existing.get("content") or "")):
-            deduped[url] = item
+        previous = deduped.get(key)
+        if previous is None or _content_size(item) > _content_size(previous):
+            deduped[key] = item
 
     merged = list(deduped.values())
-    if top_k is None or top_k <= 0:
-        # rerank disabled: keep the deduplicated (original) order
+    if not top_k or top_k <= 0:
         return merged
+    terms = _terms(f"{query} {intent}")
+    return sorted(merged, key=lambda item: _score(item, terms), reverse=True)[:top_k]
 
-    # always order by relevance, then truncate — even when nothing gets dropped,
-    # the downstream summarizer benefits from reading the most relevant sources first
-    scored = [(score_source(item, query, intent), item) for item in merged]
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    ranked = [item for _, item in scored]
-    return ranked[:top_k]
+
+def _content_size(item: dict[str, Any]) -> int:
+    return max(len(str(item.get(field) or "")) for field in ("content", "raw_content"))

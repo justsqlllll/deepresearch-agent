@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sys
+from types import SimpleNamespace
 
+from services.expander import QueryExpander
 from services.text_processing import extract_json_payload, extract_string_list
 
 
@@ -28,6 +30,20 @@ def test_extract_unparseable_returns_none():
 
 def test_extract_filters_empty_strings():
     assert extract_string_list('["a", "", "b", " "]') == ["a", "b"]
+
+
+def test_outer_array_and_malformed_expansion_entries():
+    assert extract_json_payload('prefix [invalid] [{"angle": 3}] suffix') == [{"angle": 3}]
+    assert extract_string_list('[null, 5, {"angle": 3}, "real"]') == ["real"]
+
+
+def test_expansion_preserves_original_and_counts_distinct_queries():
+    class FakeLLM:
+        def invoke(self, messages, temperature):
+            return '["Q", "", "angle   two", "ANGLE TWO", null, "angle three"]'
+
+    expander = QueryExpander(FakeLLM(), SimpleNamespace(expansion_queries=3))
+    assert expander.expand("q", "intent")[0] == ["q", "angle   two", "angle three"]
 
 
 if __name__ == "__main__":

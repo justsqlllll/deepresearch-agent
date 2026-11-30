@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import logging
+from threading import local
 from typing import Any, Optional, Tuple
 
-from runtime.search import SearchTool
-
 from config import Configuration
+from runtime.search import SearchTool
 from utils import (
     deduplicate_and_format_sources,
     format_sources,
@@ -17,7 +17,14 @@ from utils import (
 logger = logging.getLogger(__name__)
 
 MAX_TOKENS_PER_SOURCE = 2000
-_GLOBAL_SEARCH_TOOL = SearchTool(backend="hybrid")
+_worker = local()
+
+
+def _search_tool() -> SearchTool:
+    """Initialize a provider session on the first live dispatch in each worker."""
+    if not hasattr(_worker, "tool"):
+        _worker.tool = SearchTool(backend="hybrid")
+    return _worker.tool
 
 
 def dispatch_search(
@@ -26,37 +33,24 @@ def dispatch_search(
     loop_count: int,
 ) -> Tuple[dict[str, Any] | None, list[str], Optional[str], str]:
     """Execute configured search backend and normalise response payload."""
-
     search_api = get_config_value(config.search_api)
 
-    try:
-        raw_response = _GLOBAL_SEARCH_TOOL.run(
-            {
-                "input": query,
-                "backend": search_api,
-                "mode": "structured",
-                "fetch_full_page": config.fetch_full_page,
-                "max_results": 5,
-                "max_tokens_per_source": MAX_TOKENS_PER_SOURCE,
-                "loop_count": loop_count,
-            }
-        )
-    except Exception as exc:  # pragma: no cover - defensive logging
-        logger.exception("Search backend %s failed: %s", search_api, exc)
-        raise
+    raw_response = _search_tool().run(
+        {
+            "input": query,
+            "backend": search_api,
+            "mode": "structured",
+            "fetch_full_page": config.fetch_full_page,
+            "max_results": 5,
+            "max_tokens_per_source": MAX_TOKENS_PER_SOURCE,
+            "loop_count": loop_count,
+        }
+    )
 
     if isinstance(raw_response, str):
-        notices = [raw_response]
-        logger.warning("Search backend %s returned text notice: %s", search_api, raw_response)
-        payload: dict[str, Any] = {
-            "results": [],
-            "backend": search_api,
-            "answer": None,
-            "notices": notices,
-        }
-    else:
-        payload = raw_response
-        notices = list(payload.get("notices") or [])
+        raise RuntimeError("搜索后端未返回结构化结果")
+    payload = raw_response
+    notices = list(payload.get("notices") or [])
 
     backend_label = str(payload.get("backend") or search_api)
     answer_text = payload.get("answer")
@@ -83,7 +77,6 @@ def prepare_research_context(
     config: Configuration,
 ) -> tuple[str, str]:
     """Build structured context and source summary for downstream agents."""
-
     sources_summary = format_sources(search_result)
     context = deduplicate_and_format_sources(
         search_result or {"results": []},
