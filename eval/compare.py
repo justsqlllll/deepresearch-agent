@@ -14,6 +14,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from eval.judge import DIMENSIONS, valid_scores  # noqa: E402
+from services.citations import audit_citations, cited_statements  # noqa: E402
+from services.rerank import canonical_url  # noqa: E402
 
 
 def _load(pattern: str) -> tuple[dict, str]:
@@ -157,6 +159,33 @@ def _usage_summary(rows: list[dict]) -> tuple[str, dict | None]:
     }
 
 
+def _citation_summary(rows: list[dict]) -> tuple[int, int, int] | None:
+    """Aggregate across reports while resolving IDs within each report only."""
+    urls = set()
+    matched = checked = 0
+    for row in rows:
+        sources = [
+            s for t in row.get("todo_items", []) for s in t.get("sources", [])
+        ]
+        catalog = {s.get("id"): s for s in sources}
+        report = row.get("report") or ""
+        used = {key for c in cited_statements(report) for key in c.source_ids}
+        if not used or len(catalog) != len(sources) or not used <= catalog.keys():
+            return None
+        excerpts = {}
+        for key in used:
+            source = catalog[key]
+            url = canonical_url(source.get("url") or "")
+            if not url or not source.get("excerpt"):
+                return None
+            urls.add(url)
+            excerpts[key] = source["excerpt"]
+        audit = audit_citations(report, excerpts)
+        matched += audit["values_matched"]
+        checked += audit["values_checked"]
+    return len(urls), matched, checked
+
+
 def _metric_table(pairs: list) -> list[str]:
     left_rows = [left for left, _ in pairs]
     right_rows = [right for _, right in pairs]
@@ -168,6 +197,13 @@ def _metric_table(pairs: list) -> list[str]:
         for label, value in left.items()
         if label in right
     ]
+    a, b = _citation_summary(left_rows), _citation_summary(right_rows)
+    if a and b:
+        lines.append(f"| 正文引用网页数（跨报告 URL 去重） | {a[0]} | {b[0]} |")
+        if a[2] and b[2]:
+            lines.append(
+                f"| 完整摘录中匹配的数字与版本号 / 逐条陈述检查数 | {a[1]}/{a[2]} | {b[1]}/{b[2]} |"
+            )
     left_coverage, left_tokens = _usage_summary(left_rows)
     right_coverage, right_tokens = _usage_summary(right_rows)
     lines.append(
@@ -197,6 +233,8 @@ def compare(before: dict, after: dict) -> str:
             ]:
                 raise ValueError("fixed task plans differ between the paired topics")
     common_settings = (
+        "research_mode",
+        "report_evidence_mode",
         "adaptive_research",
         "max_web_research_loops",
         "max_parallel_tasks",
@@ -211,7 +249,7 @@ def compare(before: dict, after: dict) -> str:
         for k in common_settings
     ):
         raise ValueError("shared benchmark settings differ")
-    judge_ok = all(
+    judge_ok = before.get("judge_evidence") == after.get("judge_evidence") and all(
         before.get(k) and before[k] == after.get(k)
         for k in ("judge_model", "judge_endpoint_id", "rubric_version")
     )

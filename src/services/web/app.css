@@ -102,6 +102,11 @@ details>summary{cursor:pointer}
 #download{display:block;margin-left:auto}
 .report-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 #report-metrics{color:var(--muted);font-size:13px}
+#citation-audit{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 14px;margin-top:10px;padding:10px 13px;background:#e9eee6;border-radius:6px;color:var(--muted);font-size:13px}
+#citation-audit strong{color:var(--ink)}
+.audit-link{border:0;background:transparent;color:var(--green);padding:2px 0;text-decoration:underline;text-underline-offset:3px}
+.audit-note{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 12px;color:#754619;background:#f4ece0;border-left:3px solid #aa7335;padding:4px 10px;margin:4px 0 12px;font-size:13px}
+#report-body li:focus{outline:2px solid #aa7335;outline-offset:3px}
 #report-body{max-width:810px;overflow-wrap:anywhere}
 #report-body h2,#report-body h3{font:700 23px/1.55 var(--serif);margin:22px 0 10px}
 #report-body p,#report-body li{line-height:1.86;font-size:15px;margin:6px 0}

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 from config import Configuration
 from metrics import ResearchTelemetry
 from services.cache import SearchCache, normalize_query
+from services.evidence import evidence_excerpt
 from services.expander import QueryExpander
 from services.rerank import rerank_results
 from services.search import dispatch_search
@@ -60,12 +61,18 @@ class RetrievalPipeline:
         telemetry: Optional[ResearchTelemetry] = None,
         preset_queries: Optional[List[str]] = None,
         cancelled: Optional[Event] = None,
+        *,
+        defer_top_k: bool = False,
     ) -> Tuple[dict[str, Any] | None, List[str], Optional[str], str]:
         """Return ``(payload, notices, answer_text, backend_label)`` — same shape as ``dispatch_search``.
 
         ``preset_queries`` replays a fixed expansion (eval cache-warm run) and
         skips the expander, so cold-vs-warm cache comparisons share the identical
         retrieval workload.
+
+        With ``defer_top_k``, forward all citable URL winners in retrieval order
+        to the multi-round selector. Round telemetry counts the forwarded rows;
+        final source counts are recorded after global ranking.
         """
         if preset_queries:
             queries = list(preset_queries)
@@ -99,8 +106,20 @@ class RetrievalPipeline:
                 answers.append(outcome.answer)
             all_results.extend(rows)
 
-        top_k = int(self._config.rerank_top_k or 0) if self._config.rerank_mode == "lexical" else 0
-        final_results = rerank_results(all_results, query, intent, top_k)
+        top_k = (
+            self._config.rerank_top_k
+            if self._config.rerank_mode == "lexical" and not defer_top_k
+            else 0
+        )
+        final_results = rerank_results(
+            all_results,
+            query,
+            intent,
+            top_k,
+            excerpt=lambda row: evidence_excerpt(row, self._config.fetch_full_page),
+            # Unranked direct searches may also serve clients listing links.
+            allow_metadata=not top_k and not defer_top_k,
+        )
 
         failed_calls = sum(outcome.failed and not outcome.shared for outcome in outcomes)
         cache_hits = sum(outcome.from_cache for outcome in outcomes)

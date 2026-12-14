@@ -23,6 +23,8 @@ cache/
 *.log
 # 语义缓存与评测产物
 search_cache.json
+search_cache.sqlite*
+search_cache.db*
 eval/search_cache.json
 eval/results/*.json
 *.json.lock

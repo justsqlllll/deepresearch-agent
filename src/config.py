@@ -27,6 +27,11 @@ class Configuration(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
 
     research_mode: ResearchMode = "standard"
+    report_evidence_mode: Literal["focused", "prefix"] = "focused"
+    compact_summary: bool = True
+    summary_table_headers: bool = True
+    protect_writer_numbers: bool = True
+    grounded_report: bool = False
 
     cors_origins: str = "http://localhost:5173,http://localhost:5174,http://localhost:3000"
     max_concurrent_runs: int = Field(default=4, ge=1, le=64)
@@ -155,12 +160,12 @@ class Configuration(BaseModel):
     semantic_cache: bool = Field(
         default=True,
         title="Semantic Cache",
-        description="Cache search results per normalized query across runs (JSON persisted)",
+        description="Cache search results per normalized query across runs",
     )
     cache_path: str = Field(
         default="./search_cache.json",
         title="Search Cache Path",
-        description="File where the search cache is persisted",
+        description="Use .sqlite, .sqlite3 or .db for SQLite, otherwise JSON",
     )
     cache_ttl_hours: int = Field(
         default=48,

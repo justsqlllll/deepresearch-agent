@@ -116,15 +116,53 @@ function inlineText(container, text) {
   literal += text.slice(at);
   if (literal) container.append(document.createTextNode(literal));
 }
-function displayReport(markdown) {
+function auditLink(label, target) {
+  const button = element("button", "audit-link", label);
+  button.type = "button";
+  button.addEventListener("click", () => {
+    target.focus({preventScroll: true});
+    target.scrollIntoView({block: "center"});
+  });
+  return button;
+}
+function displayAudit(audit, claims) {
+  const panel = byId("citation-audit");
+  panel.hidden = true;
+  panel.replaceChildren();
+  if (!report || !Number.isInteger(audit?.values_checked) || audit.values_checked <= 0 ||
+      !Number.isInteger(audit.values_matched) || audit.values_matched < 0 ||
+      audit.values_matched > audit.values_checked) return;
+  panel.hidden = false;
+  panel.append(
+    element("strong", "", `所引摘录中找到 ${audit.values_matched} / ${audit.values_checked} 个数字或版本号`),
+    element("span", "", "仅比对字面值，请结合原文核实语境、单位和换算。")
+  );
+  const flagged = [];
+  for (const item of Array.isArray(audit.unmatched) ? audit.unmatched : []) {
+    const claim = claims.get(item?.line);
+    if (!claim || !Array.isArray(item.values) || !item.values.length) continue;
+    claim.tabIndex = -1;
+    const note = element("div", "audit-note", "摘录中未找到 " + item.values.join("、"));
+    claim.append(note);
+    flagged.push({claim, note});
+  }
+  if (flagged.length) {
+    panel.append(auditLink(`查看 ${flagged.length} 条待核对陈述 ↓`, flagged[0].claim));
+    for (let i = 1; i < flagged.length; i++) {
+      flagged[i - 1].note.append(auditLink("下一条 ↓", flagged[i].claim));
+    }
+  }
+}
+function displayReport(markdown, audit) {
   report = typeof markdown === "string" ? markdown : "";
   byId("report-metrics").textContent = "";
   byId("report-empty").hidden = !!report;
   byId("download").hidden = !report;
   const body = byId("report-body");
   body.replaceChildren();
+  const claims = new Map();
   let list = null;
-  for (const raw of report.split(/\r?\n/)) {
+  for (const [index, raw] of report.split(/\r?\n/).entries()) {
     let line = raw.trim();
     if (!line) {list = null; continue;}
     const heading = /^(#{1,6})\s+(.*)/.exec(line);
@@ -138,10 +176,12 @@ function displayReport(markdown) {
       if (!list) {list = element("ul"); body.append(list);}
       node = element("li");
       list.append(node);
+      claims.set(index + 1, node);
       line = line.slice(2).replace(/^(\[T\d+-S\d+\]) \[(.*)\]\(<https?:\/\/.*>\)$/, "$1 $2");
     } else {list = null; node = element("p"); body.append(node);}
     inlineText(node, line);
   }
+  displayAudit(audit, claims);
 }
 function flushSummaries() {
   if (byId("activity").hidden) return;
@@ -275,7 +315,7 @@ function handleEvent(event) {
       consumePartial(event.partial);
       throw new Error(event.detail || (event.code === "deadline_exceeded" ? "研究已超时。" : "服务未能完成研究。"));
     case "final_report":
-      displayReport(event.report);
+      displayReport(event.report, event.telemetry?.citation_audit);
       if (event.telemetry) {
         const metrics = [];
         const telemetry = event.telemetry;

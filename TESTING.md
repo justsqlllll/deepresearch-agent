@@ -1,6 +1,19 @@
 # 测试与复验指南
 
-离线回归检查工程行为；在线验收检查你使用的模型能否按格式规划、补查和引用；配对实验用来判断可以写进简历的性能与质量数字。三类检查可以分开执行。
+2026-12-13 本地回归通过 214 项测试和 7 项子测试，Ruff 检查通过。量化结果见[四组线上消融](eval/results/ablation_20261213.md)、[首轮线上配对](eval/results/online_20261213.md)与[离线机制对照](eval/results/experiments_20261213.md)。以下离线命令可在 Windows 工作区直接运行。通过 uv 安装时，可将下方 Python 路径换为 `uv run --locked python`。
+
+```powershell
+.\.venv-win\Scripts\python.exe -m pytest -q
+.\.venv-win\Scripts\python.exe -m ruff check src tests eval
+.\.venv-win\Scripts\python.exe -m pytest -q tests/test_ablation.py tests/test_ablation_summary.py tests/test_summary_budget.py tests/test_grounded_report.py tests/test_numeric_boundaries.py
+.\.venv-win\Scripts\python.exe -m pytest -q tests/test_citation_audit.py tests/test_evidence_probe.py tests/test_evidence_selection.py tests/test_sqlite_cache.py
+.\.venv-win\Scripts\python.exe -m eval.coalescing_probe --runs 10
+.\.venv-win\Scripts\python.exe -m eval.cache_probe --runs 6 --sizes 16 256
+```
+
+浏览器回放还会检查数字提示能否跳到正确陈述、再次提交时能否清空旧提示，以及导出文件与服务端 Markdown 是否逐字一致。进行真实研究后，以 [证据回放命令](eval/README.md#离线复验摘录与缓存) 对比同一份数据。
+
+离线回归检查工程行为。在线验收检查模型能否按格式规划、补查和引用。配对实验用于比较性能、用量和质量。三类检查可以分开执行。
 
 ## 一、准备测试机
 
@@ -79,7 +92,7 @@ uv run --locked python -m tests.live_smoke --mode stream --topic "城市污水�
 
 查看各任务的 `research_round` 事件与最终的 `research_rounds`、`stop_reason`。若有第二轮，应能看到上一轮留下的证据缺口和一条新查询；每项最多两轮，最终入选来源默认最多六条。若首轮资料已经足够，提前结束也是有效观察。离线的 `test_adaptive_research.py` 用固定响应覆盖实际进入下一轮、到达预算和拒绝重复查询的路径。
 
-## 四、生成可用于简历的实测数据
+## 四、复核性能与质量指标
 
 按照 [评测实验步骤](eval/README.md) 先跑单主题冒烟，再跑四主题基线、同计划无缓存优化、配对比较。质量分数、独立检索批次耗时和缓存冷热实验分别留档。
 
@@ -89,4 +102,4 @@ uv run --locked python -m tests.live_smoke --mode stream --topic "城市污水�
 
 ## 五、回传结果
 
-优先提供操作系统与 Python 版本、研究模型与 judge 标识、搜索后端、pytest 最后一行，以及 `qa-output/sync.json`、`qa-output/stream.jsonl`。如果目标是更新简历数字，再带上 `eval/results/before_v2.json`、`after_v2.json`、`paired_v2.md`，以及已运行的探针或缓存结果。若有失败，附首个错误、对应主题和已保存的部分输出。共享前检查研究内容及路径，凭据只保存在测试机。
+优先提供操作系统与 Python 版本、研究模型与 judge 标识、搜索后端、pytest 最后一行，以及 `qa-output/sync.json`、`qa-output/stream.jsonl`。如果需要复核配对指标，再带上 `eval/results/before_v2.json`、`after_v2.json`、`paired_v2.md`，以及已运行的探针或缓存结果。若有失败，附首个错误、对应主题和已保存的部分输出。共享前检查研究内容及路径，凭据只保存在测试机。

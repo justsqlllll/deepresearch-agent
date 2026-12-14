@@ -32,7 +32,7 @@ from runtime.tools import ToolRegistry
 from services.evidence import source_line
 from services.pipeline import RetrievalPipeline
 from services.planner import PlanningService
-from services.reporter import ReportingService
+from services.reporter import GROUNDED_INSTRUCTIONS, ReportingService
 from services.research_loop import TaskResearch
 from services.summarizer import SummarizationService
 from services.tool_events import ToolCallTracker
@@ -67,6 +67,8 @@ class DeepResearchAgent:
         instructions = report_writer_instructions.strip()
         if self.config.research_mode == "brief":
             instructions += "\n生成快速概览。每节至多一条简短判断，每条不超过两句话；直接回答主题，保留证据边界。"
+        elif self.config.grounded_report:
+            instructions += "\n" + GROUNDED_INSTRUCTIONS.strip()
         self.report_agent = ResearchAgent(
             name="报告撰写专家",
             system_prompt=instructions,
@@ -246,6 +248,21 @@ class DeepResearchAgent:
         return {
             **self._telemetry.summary(), "research_mode": self.config.research_mode,
             "llm_usage": self.llm.usage_summary(),
+            "compact_summary": self.config.research_mode == "standard" and self.config.compact_summary,
+            "summary_table_headers": (
+                self.config.research_mode == "standard"
+                and self.config.compact_summary and self.config.summary_table_headers
+            ),
+            "protect_writer_numbers": (
+                self.config.research_mode == "standard" and self.config.report_evidence_mode == "focused"
+                and self.config.protect_writer_numbers
+            ),
+            "grounded_report": self.config.research_mode == "standard" and self.config.grounded_report,
+            "report_evidence_mode": (
+                "prefix" if self.config.research_mode == "brief"
+                else self.config.report_evidence_mode
+            ),
+            "citation_audit": self.reporting.citation_audit,
         }
 
     def _run_tasks(
@@ -382,11 +399,11 @@ class DeepResearchAgent:
                 yield {"type": "task_summary_chunk", "content": task.summary, "note_id": task.note_id}
             return
         started = time.monotonic()
-        input_chars = len(self.summarizer.build_prompt(state, task, context))
+        prompt = self.summarizer.build_prompt(state, task, context)
         try:
             if stream:
                 chunks, get_summary = self.summarizer.stream_task_summary(
-                    state, task, context
+                    state, task, context, prompt=prompt
                 )
                 with closing(chunks) as summary_chunks:
                     for chunk in summary_chunks:
@@ -399,11 +416,11 @@ class DeepResearchAgent:
                         }
                 task.summary = get_summary()
             else:
-                task.summary = self.summarizer.summarize_task(state, task, context)
+                task.summary = self.summarizer.summarize_task(state, task, context, prompt=prompt)
         finally:
             self._telemetry.record_summarize(
                 task.id,
-                in_chars=input_chars,
+                in_chars=len(prompt),
                 out_chars=len(task.summary or ""),
                 seconds=time.monotonic() - started,
             )

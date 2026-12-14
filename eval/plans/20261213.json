@@ -1,0 +1,359 @@
+{
+  "topics": [
+    {
+      "id": "topic-01-easy",
+      "level": "easy",
+      "topic": "Datawhale 是一个什么样的组织",
+      "note": "单一实体、信息相对集中"
+    },
+    {
+      "id": "topic-02-medium",
+      "level": "medium",
+      "topic": "2026 年主流大语言模型 Agent 开发框架对比",
+      "note": "同类对比、需要横向取舍"
+    },
+    {
+      "id": "topic-03-hard",
+      "level": "hard",
+      "topic": "低空经济 eVTOL 产业链上游核心部件（电机、电池、飞控）的竞争格局",
+      "note": "多要素、跨领域、需要拆解"
+    },
+    {
+      "id": "topic-04-longtail",
+      "level": "longtail",
+      "topic": "去中心化自媒体平台（如 Fediverse/Mastodon）如何应对商业社交平台的分流与内容版权挑战",
+      "note": "长尾主题、检索难度高、需要多角度"
+    }
+  ],
+  "research_model": "deepseek-flash",
+  "judge_model": "deepseek-flash",
+  "judge_rubric": "evidence-full-v2",
+  "endpoint_id": "12b8deaccc34b32757dbb1497e029da0c2e7b26ffa86b9c926c08cb4692f4508",
+  "backend": "tavily",
+  "fetch_full_page": true,
+  "max_parallel_tasks": 4,
+  "arms": {
+    "before": {
+      "research_mode": "standard",
+      "adaptive_research": false,
+      "max_web_research_loops": 1,
+      "parallel_tasks": false,
+      "parallel_subqueries": false,
+      "query_expansion": false,
+      "expansion_queries": 1,
+      "rerank_top_k": 0,
+      "rerank_mode": "none",
+      "semantic_cache": false,
+      "report_evidence_mode": "prefix"
+    },
+    "after": {
+      "research_mode": "standard",
+      "adaptive_research": false,
+      "max_web_research_loops": 1,
+      "parallel_tasks": true,
+      "parallel_subqueries": true,
+      "query_expansion": true,
+      "expansion_queries": 3,
+      "rerank_top_k": 6,
+      "rerank_mode": "lexical",
+      "semantic_cache": false,
+      "report_evidence_mode": "focused"
+    }
+  },
+  "plans": {
+    "topic-01-easy": {
+      "topic": "Datawhale 是一个什么样的组织",
+      "tasks": [
+        {
+          "id": 1,
+          "title": "组织身份与官方定位",
+          "intent": "确认Datawhale的组织性质、使命定位、官方自我描述及运营主体，回答它究竟是什么类型的组织。",
+          "query": "Datawhale 官方 关于我们 组织介绍",
+          "planned_queries": [
+            "Datawhale 官方 关于我们 组织介绍",
+            "Datawhale 组织性质 定位",
+            "Datawhale 运营主体 发起方"
+          ]
+        },
+        {
+          "id": 2,
+          "title": "发展历程与治理结构",
+          "intent": "梳理Datawhale的成立背景、关键发展节点、发起人与团队构成，理解其组织运行和治理方式。",
+          "query": "Datawhale 成立时间 发展历程",
+          "planned_queries": [
+            "Datawhale 成立时间 发展历程",
+            "Datawhale 创始人 发起人 团队",
+            "Datawhale 组织架构 志愿者 运营机制"
+          ]
+        },
+        {
+          "id": 3,
+          "title": "核心项目与学习活动",
+          "intent": "识别Datawhale的主要产品、开源学习项目、课程活动和品牌项目，说明它实际提供什么。",
+          "query": "Datawhale 组队学习 开源课程",
+          "planned_queries": [
+            "Datawhale 组队学习 开源课程",
+            "Datawhale 项目 列表 AI 夏令营",
+            "Datawhale 开源教程 学习资源"
+          ]
+        },
+        {
+          "id": 4,
+          "title": "社区生态与合作影响",
+          "intent": "了解Datawhale的成员规模、参与者画像、高校企业合作、社会影响和外部评价。",
+          "query": "Datawhale 社区 成员 规模",
+          "planned_queries": [
+            "Datawhale 社区 成员 规模",
+            "Datawhale 合作伙伴 高校 企业",
+            "Datawhale 社会影响 媒体报道"
+          ]
+        },
+        {
+          "id": 5,
+          "title": "参与方式与同类比较",
+          "intent": "明确哪些人适合参与Datawhale、如何加入和贡献，并比较其与其他学习社区或开源组织的差异。",
+          "query": "Datawhale 加入方式 参与方式",
+          "planned_queries": [
+            "Datawhale 加入方式 参与方式",
+            "Datawhale 适合人群 学习路径",
+            "Datawhale 同类 学习社区 对比"
+          ]
+        }
+      ],
+      "fallback": false,
+      "seconds": 5.431,
+      "usage": {
+        "started_calls": 1,
+        "completed_calls": 1,
+        "failed_calls": 0,
+        "covered_calls": 1,
+        "input_tokens": 193,
+        "output_tokens": 1293,
+        "complete": true
+      },
+      "finished": "2026-12-13T13:30:29.791299+00:00"
+    },
+    "topic-02-medium": {
+      "topic": "2026 年主流大语言模型 Agent 开发框架对比",
+      "tasks": [
+        {
+          "id": 1,
+          "title": "2026年主流Agent开发框架全景与分类",
+          "intent": "厘清2026年主流大语言模型Agent开发框架的名单、所属类别（编排框架、多智能体框架、厂商SDK、低代码平台）及各自定位，明确后续对比的范围。",
+          "query": "2026 主流 LLM Agent 开发框架 全景 分类",
+          "planned_queries": [
+            "2026 主流 LLM Agent 开发框架 全景 分类",
+            "agentic AI framework landscape 2026 report",
+            "多智能体 编排 低代码 Agent 平台 分类"
+          ]
+        },
+        {
+          "id": 2,
+          "title": "核心架构与编排能力对比",
+          "intent": "比较LangGraph、AutoGen、CrewAI、OpenAI Agents SDK、Google ADK、Semantic Kernel等框架在状态管理、多智能体协作、工具调用、记忆与人机协同上的技术差异。",
+          "query": "LangGraph AutoGen CrewAI OpenAI Agents SDK 架构 能力 对比",
+          "planned_queries": [
+            "LangGraph AutoGen CrewAI OpenAI Agents SDK 架构 能力 对比",
+            "agent framework state management tool calling memory comparison",
+            "Google ADK Semantic Kernel multi-agent orchestration feature matrix"
+          ]
+        },
+        {
+          "id": 3,
+          "title": "生产部署与企业适用条件",
+          "intent": "评估各框架在生产环境中的可观测性、安全合规、部署方式、生态集成、成本与学习曲线，给出不同团队与场景下的适用条件。",
+          "query": "Agent 框架 生产部署 可观测性 安全 选型",
+          "planned_queries": [
+            "Agent 框架 生产部署 可观测性 安全 选型",
+            "LLM agent framework enterprise readiness security compliance 2026",
+            "Agent 框架 学习曲线 成本 适用场景 团队选型"
+          ]
+        },
+        {
+          "id": 4,
+          "title": "性能基准与实测数据",
+          "intent": "收集各框架在GAIA、SWE-bench、AgentBench等基准上的任务成功率、延迟与Token成本数据，以及独立第三方评测结果。",
+          "query": "Agent 框架 基准测试 GAIA SWE-bench 性能 数据",
+          "planned_queries": [
+            "Agent 框架 基准测试 GAIA SWE-bench 性能 数据",
+            "multi-agent framework latency token cost benchmark 2026",
+            "LLM agent orchestration independent evaluation results"
+          ]
+        },
+        {
+          "id": 5,
+          "title": "生态支持、协议标准化与演进趋势",
+          "intent": "考察各框架的社区活跃度、文档质量、厂商路线图，以及对MCP、A2A等互操作协议的支持情况，判断长期演进方向与选型风险。",
+          "query": "Agent 框架 生态 社区 MCP A2A 支持 2026",
+          "planned_queries": [
+            "Agent 框架 生态 社区 MCP A2A 支持 2026",
+            "agent framework GitHub adoption documentation comparison 2026",
+            "LLM agent framework roadmap interoperability trend"
+          ]
+        }
+      ],
+      "fallback": false,
+      "seconds": 7.188,
+      "usage": {
+        "started_calls": 1,
+        "completed_calls": 1,
+        "failed_calls": 0,
+        "covered_calls": 1,
+        "input_tokens": 199,
+        "output_tokens": 1929,
+        "complete": true
+      },
+      "finished": "2026-12-13T13:30:31.555904+00:00"
+    },
+    "topic-03-hard": {
+      "topic": "低空经济 eVTOL 产业链上游核心部件（电机、电池、飞控）的竞争格局",
+      "tasks": [
+        {
+          "id": 1,
+          "title": "eVTOL上游核心部件竞争格局总览",
+          "intent": "识别电机、电池、飞控三类核心部件的全球与中国竞争结构、头部厂商、市场集中度和价值分布",
+          "query": "eVTOL 上游 核心部件 电机 电池 飞控 竞争格局 市场份额",
+          "planned_queries": [
+            "eVTOL 上游 核心部件 电机 电池 飞控 竞争格局 市场份额",
+            "eVTOL 产业链 上游 核心部件 行业报告 厂商",
+            "低空经济 核心部件 市场规模 价值量 占比"
+          ]
+        },
+        {
+          "id": 2,
+          "title": "eVTOL电机与电推进系统竞争格局",
+          "intent": "分析eVTOL电机/电推进系统的技术路线、主要供应商、适航门槛与竞争态势",
+          "query": "eVTOL 电机 电推进系统 竞争格局 主要厂商",
+          "planned_queries": [
+            "eVTOL 电机 电推进系统 竞争格局 主要厂商",
+            "eVTOL 电推进系统 行业报告 供应商",
+            "eVTOL 电机 功率密度 适航认证 企业 对比"
+          ]
+        },
+        {
+          "id": 3,
+          "title": "eVTOL动力电池竞争格局",
+          "intent": "梳理eVTOL动力电池的高能量密度路线、主要企业、装机份额与商业化进展",
+          "query": "eVTOL 动力电池 竞争格局 主要企业",
+          "planned_queries": [
+            "eVTOL 动力电池 竞争格局 主要企业",
+            "eVTOL 电池 高能量密度 适航认证 厂商",
+            "eVTOL 动力电池 装机 份额 市场规模"
+          ]
+        },
+        {
+          "id": 4,
+          "title": "eVTOL飞控系统竞争格局",
+          "intent": "研究eVTOL飞控系统的冗余架构、核心供应商、技术壁垒与市场竞争格局",
+          "query": "eVTOL 飞控系统 竞争格局 主要供应商",
+          "planned_queries": [
+            "eVTOL 飞控系统 竞争格局 主要供应商",
+            "eVTOL flight control system supplier landscape",
+            "eVTOL 飞控 冗余 适航认证 企业 对比"
+          ]
+        },
+        {
+          "id": 5,
+          "title": "适航认证、供应链壁垒与国产替代",
+          "intent": "评估核心部件适航准入、供应链安全与国产化替代对竞争格局的影响",
+          "query": "eVTOL 核心部件 适航认证 供应链 壁垒 国产化",
+          "planned_queries": [
+            "eVTOL 核心部件 适航认证 供应链 壁垒 国产化",
+            "eVTOL 电机 电池 飞控 适航标准 准入条件",
+            "eVTOL 核心部件 国产替代 供应链 安全 厂商"
+          ]
+        }
+      ],
+      "fallback": false,
+      "seconds": 5.504,
+      "usage": {
+        "started_calls": 1,
+        "completed_calls": 1,
+        "failed_calls": 0,
+        "covered_calls": 1,
+        "input_tokens": 208,
+        "output_tokens": 1421,
+        "complete": true
+      },
+      "finished": "2026-12-13T13:30:29.869375+00:00"
+    },
+    "topic-04-longtail": {
+      "topic": "去中心化自媒体平台（如 Fediverse/Mastodon）如何应对商业社交平台的分流与内容版权挑战",
+      "tasks": [
+        {
+          "id": 1,
+          "title": "商业平台分流与用户迁移机制",
+          "intent": "分析商业社交平台的网络效应、API政策、审核与创作者激励如何造成用户分流，以及Fediverse在用户迁移、留存和社区认同上的应对机制。",
+          "query": "Mastodon 用户迁移 商业社交平台 网络效应 分流 研究",
+          "planned_queries": [
+            "Mastodon 用户迁移 商业社交平台 网络效应 分流 研究",
+            "Twitter API 变更 Mastodon 注册量 数据",
+            "去中心化社交 用户留存 迁移 适用条件"
+          ]
+        },
+        {
+          "id": 2,
+          "title": "联邦架构与互操作性治理",
+          "intent": "研究ActivityPub、联邦实例、实例封禁、内容审核与可迁移身份等机制，如何支撑去中心化平台应对商业平台竞争并维持开放互操作。",
+          "query": "ActivityPub 联邦宇宙 互操作性 实例治理 内容审核",
+          "planned_queries": [
+            "ActivityPub 联邦宇宙 互操作性 实例治理 内容审核",
+            "Fediverse 实例封禁 内容审核 案例",
+            "去中心化身份 可迁移账号 适用条件"
+          ]
+        },
+        {
+          "id": 3,
+          "title": "内容版权与许可合规挑战",
+          "intent": "识别联邦宇宙中转载、缓存、删除、DMCA、CC许可和AI训练数据等版权问题，评估去中心化架构下内容归属与合规责任分配。",
+          "query": "Fediverse 内容版权 转载 缓存 删除 许可",
+          "planned_queries": [
+            "Fediverse 内容版权 转载 缓存 删除 许可",
+            "Mastodon 转载 版权 归属 许可协议",
+            "联邦宇宙 内容缓存 删除 合规 DMCA"
+          ]
+        },
+        {
+          "id": 4,
+          "title": "竞争平台策略与案例比较",
+          "intent": "比较Mastodon、Bluesky、Threads与X等平台在用户增长、功能设计、内容审核和创作者激励上的差异，提炼去中心化平台的竞争回应路径。",
+          "query": "Mastodon Bluesky Threads 竞争 比较 用户增长",
+          "planned_queries": [
+            "Mastodon Bluesky Threads 竞争 比较 用户增长",
+            "Twitter 替代平台 功能 内容审核 对比",
+            "商业社交平台 创作者激励 去中心化 适用条件"
+          ]
+        },
+        {
+          "id": 5,
+          "title": "可持续运营与版权治理制度",
+          "intent": "探讨Fediverse实例的运营成本、资助模式、创作者收益机制与版权治理政策，形成去中心化自媒体平台长期可持续发展的制度建议。",
+          "query": "Fediverse 可持续运营 创作者激励 版权治理",
+          "planned_queries": [
+            "Fediverse 可持续运营 创作者激励 版权治理",
+            "Mastodon 实例 运营成本 资助 模式",
+            "去中心化社交 创作者 收益 机制 案例"
+          ]
+        }
+      ],
+      "fallback": false,
+      "seconds": 6.945,
+      "usage": {
+        "started_calls": 1,
+        "completed_calls": 1,
+        "failed_calls": 0,
+        "covered_calls": 1,
+        "input_tokens": 210,
+        "output_tokens": 1570,
+        "complete": true
+      },
+      "finished": "2026-12-13T13:30:31.301946+00:00"
+    }
+  },
+  "plan_sha256": {
+    "topic-01-easy": "fa30fcc77530e0239750538175c25d417a3012cf3b56705f37247a0d49398732",
+    "topic-02-medium": "68273447b07b4465765189e6b2f2ecc1119b75e30bd6397d17e94a11aea8d5b9",
+    "topic-03-hard": "0ef559fa62d16e97cfc55e5404ff297f5bfaa971689560b23851418ce2e8465e",
+    "topic-04-longtail": "10bfe86a79a1b719bd9027a03f0d19cb3389d5ddba0d0ef8b87afa0150592b75"
+  }
+}

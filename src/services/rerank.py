@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
@@ -13,7 +13,7 @@ _MAX_SNIPPET_CHARS = 800
 _TRACKING_PARAMS = {"gclid", "fbclid", "msclkid"}
 
 
-def _terms(text: str) -> set[str]:
+def lexical_terms(text: str) -> set[str]:
     """Use words for Latin text and overlapping bigrams for unsegmented Han text."""
     terms = set()
     for token in _TERM_RE.findall(unicodedata.normalize("NFKC", text).casefold()):
@@ -55,39 +55,57 @@ def canonical_url(url: str) -> str | None:
     return urlunsplit((parts.scheme, host, parts.path or "/", "&".join(retained), ""))
 
 
-def _score(source: dict[str, Any], query_terms: set[str]) -> float:
+def _score(
+    source: dict[str, Any], query_terms: set[str], snippet: str | None = None
+) -> float:
     title = str(source.get("title") or "")
-    snippet = str(source.get("content") or source.get("raw_content") or "")
-    return 2 * len(_terms(title) & query_terms) + len(
-        _terms(snippet[:_MAX_SNIPPET_CHARS]) & query_terms
+    if snippet is None:
+        snippet = str(source.get("content") or source.get("raw_content") or "")
+    return 2 * len(lexical_terms(title) & query_terms) + len(
+        lexical_terms(snippet[:_MAX_SNIPPET_CHARS]) & query_terms
     )
 
 
 def score_source(source: dict[str, Any], query: str, intent: str) -> float:
     """Score title matches twice as highly as excerpt matches."""
-    return _score(source, _terms(f"{query} {intent}"))
+    return _score(source, lexical_terms(f"{query} {intent}"))
 
 
 def rerank_results(
-    results: Iterable[dict[str, Any]], query: str, intent: str, top_k: int
+    results: Iterable[dict[str, Any]],
+    query: str,
+    intent: str,
+    top_k: int,
+    *,
+    excerpt: Callable[[dict[str, Any]], str] | None = None,
+    allow_metadata: bool = False,
 ) -> list[dict[str, Any]]:
-    """Keep the richest copy per URL. Ties preserve the order of the first appearance."""
-    deduped: dict[str, dict[str, Any]] = {}
+    """Rank by visible evidence when supplied. First appearance breaks ties.
+
+    With an excerpt selector, discard unquotable results before URL deduplication.
+    Metadata-only search can retain those rows, but a citable copy always wins.
+    """
+    deduped: dict[str, tuple[dict[str, Any], str | None, int]] = {}
     for item in results:
         if not isinstance(item, dict) or not isinstance(item.get("url"), str):
             continue
         key = canonical_url(item["url"].strip())
         if not key:
             continue
+        text = excerpt(item) if excerpt else None
+        if text == "" and not allow_metadata:
+            continue
+        size = len(text) if text is not None else _content_size(item)
         previous = deduped.get(key)
-        if previous is None or _content_size(item) > _content_size(previous):
-            deduped[key] = item
+        if previous is None or size > previous[2]:
+            deduped[key] = item, text, size
 
     merged = list(deduped.values())
-    if not top_k or top_k <= 0:
-        return merged
-    terms = _terms(f"{query} {intent}")
-    return sorted(merged, key=lambda item: _score(item, terms), reverse=True)[:top_k]
+    if top_k > 0:
+        terms = lexical_terms(f"{query} {intent}")
+        merged.sort(key=lambda row: _score(row[0], terms, row[1]), reverse=True)
+        merged = merged[:top_k]
+    return [item for item, _, _ in merged]
 
 
 def _content_size(item: dict[str, Any]) -> int:

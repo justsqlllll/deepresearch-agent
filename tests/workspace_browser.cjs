@@ -60,8 +60,59 @@ async function main() {
     assert.equal(await page.locator("#source-count").innerText(), String(task.sources.length));
     await page.locator("#tab-report").click();
     assert.ok(await page.locator("#download").isVisible());
+    assert.ok(await page.locator("#citation-audit").isHidden());
+
+    // Keep the recorded report intact and exercise audit line mapping on a fixed CRLF draft.
+    const source = {id: "T1-S1", title: "样本", url: "https://example.org/", excerpt: "2024 年发布了 v1.2.0"};
+    const report = [
+      "# 摘录核对", "", "## 核心洞见", "",
+      "- 2024 年发布了 v1.2.0 [T1-S1]", "- 同比增长 15.2% [T1-S1]", "",
+      "- 2025 年发布了 v1.3.0 [T1-S1]",
+    ].join("\r\n");
+    const audit = {
+      cited_statements: 3, numeric_statements: 3, values_checked: 5, values_matched: 2,
+      unmatched: [
+        {line: 6, values: ["15.2%"], source_ids: [source.id]},
+        {line: 8, values: ["2025", "v1.3.0"], source_ids: [source.id]},
+      ],
+    };
+    const events = [
+      {type: "sources", sources: [source]},
+      {type: "final_report", report, telemetry: {citation_audit: audit}},
+      {type: "done"},
+    ];
+    await page.unroute("**/research/stream");
+    await page.route("**/research/stream", route => route.fulfill({
+      contentType: "text/event-stream",
+      body: events.map(row => "data: " + JSON.stringify(row) + "\n\n").join(""),
+    }));
+    await page.locator("#start").click();
+    await page.waitForFunction(() => document.querySelector("#status").dataset.state === "completed");
+    await page.locator("#tab-report").click();
+    assert.match(await page.locator("#citation-audit").innerText(), /2 \/ 5/);
+    assert.equal(await page.locator(".audit-note").count(), 2);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    await page.locator("#citation-audit button").click();
+    assert.match(await page.locator("#report-body li:focus").innerText(), /同比增长 15.2%/);
+    await page.locator(".audit-note button").click();
+    assert.match(await page.locator("#report-body li:focus .audit-note").innerText(), /2025、v1.3.0/);
+    const exported = page.waitForEvent("download");
+    await page.locator("#download").click();
+    assert.equal(fs.readFileSync(await (await exported).path(), "utf8"), report);
+    await page.locator("#report-body li").last().locator(".citation").click();
+    assert.equal(await page.locator("#sources .excerpt").innerText(), source.excerpt);
+
+    // A report without numbers must not retain warnings from the prior run.
+    events[1] = {type: "final_report", report: "- 无数值 [T1-S1]", telemetry: {
+      citation_audit: {cited_statements: 1, numeric_statements: 0, values_checked: 0, values_matched: 0, unmatched: []},
+    }};
+    await page.locator("#start").click();
+    await page.waitForFunction(() => document.querySelector("#report-body").textContent.includes("无数值"));
+    await page.locator("#tab-report").click();
+    assert.ok(await page.locator("#citation-audit").isHidden());
+    assert.equal(await page.locator(".audit-note").count(), 0);
     assert.deepEqual(errors, []);
-    console.log("Browser acceptance passed: mobile, both modes, event replay, citations, download, HTTP 429 and partial timeout");
+    console.log("Browser acceptance passed: mobile, both modes, event replay, citations, numeric checks, download, HTTP 429 and partial timeout");
   } finally {
     await browser.close();
   }

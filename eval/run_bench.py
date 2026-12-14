@@ -18,12 +18,13 @@ sys.path.insert(0, str(EVAL_ROOT.parent / "src"))
 
 from eval.judge import (  # noqa: E402
     DIMENSIONS,
-    RUBRIC_VERSION,
+    RUBRICS,
     JudgeService,
     evidence_text,
 )
 
 logger = logging.getLogger(__name__)
+RUBRIC_VERSION = RUBRICS["focused"]  # Compatibility with archived runner scripts.
 RESULTS_DIR = EVAL_ROOT / "results"
 BASELINE = {
     "research_mode": "standard",
@@ -156,14 +157,16 @@ def assess_research(record: dict) -> tuple[str, str]:
     return "ok", ""
 
 
-def _score(record: dict, judge: JudgeService) -> None:
+def _score(record: dict, judge: JudgeService, mode: str = "focused") -> None:
     record["judge"] = None
     record.pop("judge_error", None)
     if record.get("research_status") != "ok":
         return
     try:
         record["judge"] = judge.judge(
-            record["topic"], record["report"], evidence_text(record["todo_items"])
+            record["topic"],
+            record["report"],
+            evidence_text(record["todo_items"], record["report"], mode=mode),
         )
     except Exception as exc:
         # The paid research result stays usable for rejudging after a judge outage.
@@ -254,7 +257,7 @@ def run_topic(topic: dict, config, *, plan=None) -> dict:
     return record
 
 
-def _rejudge(path: Path, out: Path, config) -> None:
+def _rejudge(path: Path, out: Path, config, mode: str = "focused") -> None:
     doc = _read(path)
     if doc.get("schema_version") != 2:
         raise ValueError(
@@ -264,11 +267,12 @@ def _rejudge(path: Path, out: Path, config) -> None:
     doc.update(
         judge_model=model,
         judge_endpoint_id=_endpoint_id(config),
-        rubric_version=RUBRIC_VERSION,
+        rubric_version=RUBRICS[mode],
+        judge_evidence=mode,
         rejudged_at=datetime.now(timezone.utc).isoformat(),
     )
     for record in doc["topics"]:
-        _score(record, judge)
+        _score(record, judge, mode)
     _save(out, doc)
     if any(t.get("judge_error") for t in doc["topics"]):
         raise SystemExit(1)
@@ -294,6 +298,7 @@ def main() -> None:
     parser.add_argument("--topics", default="all", help="1-2,4 or all")
     parser.add_argument("--max-topics", type=int, default=0)
     parser.add_argument("--skip-judge", action="store_true")
+    parser.add_argument("--judge-evidence", choices=RUBRICS, default="focused")
     parser.add_argument(
         "--cache-clear",
         action="store_true",
@@ -310,7 +315,7 @@ def main() -> None:
     if out.exists():
         parser.error(f"output already exists; select a new path: {out}")
     if args.rejudge:
-        _rejudge(args.rejudge, out, Configuration.from_env())
+        _rejudge(args.rejudge, out, Configuration.from_env(), args.judge_evidence)
         return
 
     if bool(args.replay) != (args.phase == "after_warm"):
@@ -360,7 +365,8 @@ def main() -> None:
         "llm_provider": config.llm_provider,
         "research_endpoint_id": _endpoint_id(config),
         "judge_endpoint_id": _endpoint_id(config) if judge else None,
-        "rubric_version": RUBRIC_VERSION,
+        "rubric_version": RUBRICS[args.judge_evidence],
+        "judge_evidence": args.judge_evidence,
         "dimensions": list(DIMENSIONS),
         "search_backend": config.search_api.value,
         "requested_topics": [t["id"] for t in topics],
@@ -377,6 +383,11 @@ def main() -> None:
                 "cache_ttl_hours",
                 "strip_thinking_tokens",
                 "llm_stream_usage",
+                "report_evidence_mode",
+                "compact_summary",
+                "summary_table_headers",
+                "grounded_report",
+                "protect_writer_numbers",
             }
         },
         "plan_mode": "exact_queries"
@@ -405,7 +416,7 @@ def main() -> None:
                 "judge": None,
             }
         if judge is not None:
-            _score(record, judge)
+            _score(record, judge, args.judge_evidence)
         doc["topics"].append(record)
         if args.phase == "after" and cache_file.is_file():
             doc["cache_sha256"] = hashlib.sha256(cache_file.read_bytes()).hexdigest()

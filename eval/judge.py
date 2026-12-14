@@ -5,12 +5,18 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
+from services.passages import report_hints, select_passage
 from services.text_processing import extract_json_payload
 
 if TYPE_CHECKING:
     from runtime.llm import ResearchLLM
 
-RUBRIC_VERSION = "evidence-excerpt-v1"
+RUBRICS = {
+    "prefix": "evidence-excerpt-v1",
+    "focused": "evidence-focused-v2",
+    "full": "evidence-full-v2",
+}
+RUBRIC_VERSION = RUBRICS["focused"]
 DIMENSIONS = {
     "coverage": "信息覆盖度",
     "fidelity": "忠实度",
@@ -29,8 +35,10 @@ structure：组织是否清晰，论证是否连贯。depth：是否比较替代
 scores 填整数，rationale 为各维简短的中文理由。"""
 
 
-def evidence_text(items: list[dict]) -> str:
-    """Give every retained source an excerpt, preserving task order and IDs."""
+def evidence_text(items: list[dict], report: str = "", *, mode: str = "focused") -> str:
+    """Serialize a consistent evidence view without altering the original snapshots."""
+    if mode not in RUBRICS:
+        raise ValueError(f"unknown evidence mode: {mode}")
     evidence = [
         {key: str(source.get(key) or "") for key in ("id", "title", "url", "excerpt")}
         for item in items
@@ -40,9 +48,15 @@ def evidence_text(items: list[dict]) -> str:
     if not evidence:
         raise ValueError("no retained source excerpts available for judging")
     # Distribute the excerpt budget across tasks instead of dropping later tasks.
-    limit = min(800, max(1, 18000 // len(evidence)))
-    for source in evidence:
-        source["excerpt"] = source["excerpt"][:limit]
+    if mode != "full":
+        limit = min(800, 18000 // len(evidence))
+        if not limit:
+            raise ValueError("more sources than available excerpt characters")
+        hints = report_hints(report) if mode == "focused" else {}
+        for source in evidence:
+            source["excerpt"] = select_passage(
+                source["excerpt"], hints.get(source["id"], ""), limit
+            )
     return json.dumps(evidence, ensure_ascii=False)
 
 

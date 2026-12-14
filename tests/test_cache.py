@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+import os
 import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from services.cache import SearchCache, jaccard, normalize_query
 
@@ -132,6 +134,43 @@ def test_processes_keep_each_others_entries():
             for future in futures:
                 future.result(timeout=30)
         assert SearchCache(path).size == 10
+
+
+def test_windows_reader_temporarily_blocks_replace():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "c.json"
+        cache = SearchCache(path)
+        cache.put("old", {"results": [{"url": "a"}]})
+        busy = PermissionError("sharing violation")
+        busy.winerror = 32
+        replace = os.replace
+        attempts = []
+
+        def blocked_once(src, dst):
+            attempts.append(src)
+            if len(attempts) == 1:
+                raise busy
+            replace(src, dst)
+
+        with patch("services.cache.os.replace", blocked_once):
+            cache.put("new", {"results": [{"url": "b"}]})
+        assert len(attempts) == 2 and attempts[0] == attempts[1]
+        assert SearchCache(path).size == 2
+        with patch("services.cache.os.replace", side_effect=busy) as blocked:
+            cache.put("blocked", {"results": [{"url": "c"}]})
+        assert blocked.call_count == 5
+        assert SearchCache(path).size == 2
+        assert not Path(blocked.call_args.args[0]).exists()
+
+
+def test_unreadable_cache_cannot_be_overwritten_by_a_partial_snapshot():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "c.json"
+        SearchCache(path).put("old", {"results": [{"url": "a"}]})
+        original = path.read_bytes()
+        with patch.object(Path, "read_text", side_effect=PermissionError):
+            SearchCache(path).put("new", {"results": [{"url": "b"}]})
+        assert path.read_bytes() == original
 
 
 if __name__ == "__main__":

@@ -78,6 +78,7 @@ class TaskResearch:
                     telemetry=self.telemetry,
                     preset_queries=queries,
                     cancelled=cancelled,
+                    defer_top_k=limit > 1 or not top_k,
                 )
             except Exception:
                 # An unexpected provider failure must not discard evidence from earlier rounds.
@@ -109,13 +110,28 @@ class TaskResearch:
                     candidates.append(row)
             new_count = len(seen_urls) - before
             previous = retained
-            retained = rerank_results(candidates, task.query, task.intent, top_k)
+            # The pipeline already ranked single-pass results. For adaptive
+            # research, each round contributes its entire citable pool and the
+            # original task (not the narrower follow-up) determines relevance.
+            retained = (
+                rerank_results(
+                    candidates,
+                    task.query,
+                    task.intent,
+                    top_k,
+                    excerpt=lambda row: evidence_excerpt(row, self.config.fetch_full_page),
+                )
+                if limit > 1
+                else candidates
+            )
             next_gap = next_query = None
             if cancelled.is_set():
                 decision = "cancelled"
             elif data.get("all_searches_failed"):
                 decision = "search_failed"
-            elif not new_count or retained == previous:
+            # A richer copy of a known URL can change what the reviewer sees
+            # even when the count of newly discovered URLs is zero.
+            elif retained == previous:
                 decision = "no_new_evidence"
             elif not self.config.adaptive_research:
                 decision = "single_pass"

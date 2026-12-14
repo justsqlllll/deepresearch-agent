@@ -1,0 +1,130 @@
+{
+  "fixture": "4 concurrent tasks x (2 common queries + 1 distinct); 4 slots; 100 ms stub; no cache or LLM",
+  "trials": [
+    {
+      "independent": {
+        "dispatches": 12,
+        "coalesced": 0,
+        "wall_seconds": 0.30419890000484884
+      },
+      "shared": {
+        "dispatches": 6,
+        "coalesced": 6,
+        "wall_seconds": 0.2022255000192672
+      }
+    },
+    {
+      "shared": {
+        "dispatches": 6,
+        "coalesced": 6,
+        "wall_seconds": 0.20194890000857413
+      },
+      "independent": {
+        "dispatches": 12,
+        "coalesced": 0,
+        "wall_seconds": 0.3024282001424581
+      }
+    },
+    {
+      "independent": {
+        "dispatches": 12,
+        "coalesced": 0,
+        "wall_seconds": 0.30318740010261536
+      },
+      "shared": {
+        "dispatches": 6,
+        "coalesced": 6,
+        "wall_seconds": 0.20253000012598932
+      }
+    },
+    {
+      "shared": {
+        "dispatches": 6,
+        "coalesced": 6,
+        "wall_seconds": 0.2025466999039054
+      },
+      "independent": {
+        "dispatches": 12,
+        "coalesced": 0,
+        "wall_seconds": 0.3035155001562089
+      }
+    },
+    {
+      "independent": {
+        "dispatches": 12,
+        "coalesced": 0,
+        "wall_seconds": 0.30284979986026883
+      },
+      "shared": {
+        "dispatches": 6,
+        "coalesced": 6,
+        "wall_seconds": 0.20282729994505644
+      }
+    },
+    {
+      "shared": {
+        "dispatches": 6,
+        "coalesced": 6,
+        "wall_seconds": 0.2024135000538081
+      },
+      "independent": {
+        "dispatches": 12,
+        "coalesced": 0,
+        "wall_seconds": 0.30336609994992614
+      }
+    },
+    {
+      "independent": {
+        "dispatches": 12,
+        "coalesced": 0,
+        "wall_seconds": 0.30327720008790493
+      },
+      "shared": {
+        "dispatches": 6,
+        "coalesced": 6,
+        "wall_seconds": 0.2027682000771165
+      }
+    },
+    {
+      "shared": {
+        "dispatches": 6,
+        "coalesced": 6,
+        "wall_seconds": 0.20255960011854768
+      },
+      "independent": {
+        "dispatches": 12,
+        "coalesced": 0,
+        "wall_seconds": 0.3026598000433296
+      }
+    },
+    {
+      "independent": {
+        "dispatches": 12,
+        "coalesced": 0,
+        "wall_seconds": 0.30320960003882647
+      },
+      "shared": {
+        "dispatches": 6,
+        "coalesced": 6,
+        "wall_seconds": 0.202331000007689
+      }
+    },
+    {
+      "shared": {
+        "dispatches": 6,
+        "coalesced": 6,
+        "wall_seconds": 0.20231930003501475
+      },
+      "independent": {
+        "dispatches": 12,
+        "coalesced": 0,
+        "wall_seconds": 0.30298150004819036
+      }
+    }
+  ],
+  "median_seconds": {
+    "independent": 0.3031985000707209,
+    "shared": 0.2024717500898987
+  },
+  "median_reduction_pct": 33.22138795453399
+}
